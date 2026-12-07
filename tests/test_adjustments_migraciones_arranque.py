@@ -92,6 +92,13 @@ def test_varios_workers_a_la_vez(base_temporal):  # noqa: F811
     assert resultados == [ARCHIVOS] * 4
 
 
+def test_sql_compatible_con_postgres_12():
+    """El servidor usa Postgres 12: gen_random_uuid() no existe ahí sin pgcrypto."""
+    for ruta in migrations.SQL_DIR.glob("*.sql"):
+        sentencias = [linea.split("--")[0] for linea in ruta.read_text(encoding="utf-8").splitlines()]
+        assert "gen_random_uuid" not in "\n".join(sentencias), ruta.name
+
+
 def test_reaplicar_sobre_datos_no_los_cambia(base_temporal):  # noqa: F811
     migrations.aplicar_migraciones(base_temporal, intentos=1)
     foto = """SELECT (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM ajustes.corrida c),
@@ -101,8 +108,9 @@ def test_reaplicar_sobre_datos_no_los_cambia(base_temporal):  # noqa: F811
     conn.autocommit = True
     try:
         with conn.cursor() as cur:
-            cur.execute("""INSERT INTO ajustes.corrida (ucp, semana_inicio, fecha_corte, fecha_emision, estado)
-                           VALUES ('U', '2026-01-05', '2026-01-01', '2026-01-02', 'aprobada')""")
+            cur.execute("""INSERT INTO ajustes.corrida (id, ucp, semana_inicio, fecha_corte, fecha_emision, estado)
+                           VALUES ('00000000-0000-0000-0000-000000000001', 'U', '2026-01-05', '2026-01-01',
+                                   '2026-01-02', 'aprobada')""")
         migrations.aplicar_migraciones(base_temporal, intentos=1)  # primera pasada: snapshot de la corrida
         with conn.cursor() as cur:
             cur.execute(foto)

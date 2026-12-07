@@ -1,12 +1,12 @@
 -- Esquema de persistencia del servicio de ajustes por pasos (Fase 1).
 -- Idempotente: se puede aplicar varias veces (scripts/apply_adjustments_schema.py).
--- Los ids (uuid) se generan en Python (uuid4); el DEFAULT con gen_random_uuid()
--- (nativo desde Postgres 13) es solo respaldo para inserciones manuales.
+-- Los ids (uuid) se generan en Python (uuid4). Sin DEFAULT en la base: gen_random_uuid() solo es
+-- nativo desde Postgres 13 y el servidor usa Postgres 12.
 
 CREATE SCHEMA IF NOT EXISTS ajustes;
 
 CREATE TABLE IF NOT EXISTS ajustes.corrida (
-    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    id              uuid PRIMARY KEY,
     ucp             text        NOT NULL,
     semana_inicio   date        NOT NULL,
     fecha_corte     date        NOT NULL,
