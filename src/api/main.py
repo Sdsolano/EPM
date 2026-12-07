@@ -47,6 +47,7 @@ from src.adjustments.router import (
 )
 from src.adjustments.router_asr import router as adjustments_asr_router
 from src.adjustments.router_insights import router as adjustments_insights_router
+from src.adjustments.migrations import migrar_en_segundo_plano
 
 # Cliente del portal IDO de XM (DNA) — instancia única a nivel de módulo
 # para reutilizar el token de Azure B2C (dura 1h) entre requests.
@@ -4398,6 +4399,8 @@ async def startup_event():
     logger.info(f"Versión: 1.0.0")
     logger.info(f"Documentación: http://localhost:8000/docs")
     logger.info("="*80)
+    if not demo_activo():  # en modo demo las migraciones ya las aplica src/api/demo.py
+        migrar_en_segundo_plano()
 
 
 @app.on_event("shutdown")
