@@ -92,11 +92,16 @@ def regresar_nuevo_csv_clima(response_json,ruta):
             filas.append(fila)
     df_final = pd.DataFrame(filas)
     df_inicial= pd.read_csv(ruta)
-    print(df_inicial)
-    print(df_final)
     df_concat= pd.concat([df_inicial,df_final],axis=0, ignore_index=True)
-    df_concat.drop_duplicates(inplace=True)
+    # Una sola fila por (fecha, periodo): lo recién descargado reemplaza a lo
+    # guardado (jano-proxy corrige datos hacia atrás). last() toma el último
+    # valor no nulo, así un hueco en la API no borra un dato que ya teníamos.
+    df_concat= df_concat.groupby(["fecha","periodo"], as_index=False).last()
     df_concat.to_csv(ruta, index=False)
+# Días hacia atrás (desde el último guardado, sin pasar de hoy) que se vuelven
+# a pedir, para recoger correcciones de datos ya descargados.
+DIAS_REVISION_CLIMA = 180
+
 #-- 4. Función para solicitar datos climáticos y generar CSV ---
 def req_clima_api(ucp):
     path = Path(__file__).resolve().parent.parent.parent / "data" / "raw" / ucp / "clima_new.csv"
@@ -105,34 +110,29 @@ def req_clima_api(ucp):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         df=pd.DataFrame(columns=["fecha","periodo","p_t","p_h","p_v","p_i"])
         df.to_csv(path, index=False)
-        base_url = _pronosticos_base_url()
-        url = f"{base_url}/api/v1/admin/configuracion-interna/cargarVariablesClimaticasxUCPDesdeFecha/{ucp}/2005-11-06"
-        response = requests.get(url)
-        response_json = response.json()
-        print(response_json)
-        # Un mercado nuevo puede no tener clima ingestado todavía (ej. sin
-        # ciudad asociada en jano-proxy) — sin esto, un mercado sin clima
-        # tumbaba TODO el flujo (hourly y diario) con KeyError: 'data' acá.
-        # Se deja el CSV vacío con headers (ya creado arriba) y el
-        # pipeline sigue sin variables climáticas en vez de fallar.
-        if response_json.get("data"):
-            regresar_nuevo_csv_clima(response_json, path)
-        else:
-            print(f"Sin datos climáticos para {ucp} — se continúa sin clima.")
+
+    # No basta pedir desde la última fecha guardada: las correcciones de días
+    # anteriores nunca llegarían. Sin datos guardados se pide todo.
+    ultima = pd.to_datetime(pd.read_csv(path)["fecha"]).max()
+    if pd.isna(ultima):
+        fecha_inicio = "2005-11-06"
     else:
-        df=pd.read_csv(path)
-        fecha_inicio=df['fecha'].max()
-        if not fecha_inicio or pd.isna(fecha_inicio):
-            fecha_inicio='2005-11-06'
-        base_url = _pronosticos_base_url()
-        url = f"{base_url}/api/v1/admin/configuracion-interna/cargarVariablesClimaticasxUCPDesdeFecha/{ucp}/{fecha_inicio}"
-        response = requests.get(url)
-        response_json = response.json()
-        print(response_json)
-        if response_json.get("data"):
-            regresar_nuevo_csv_clima(response_json, path)
-        else:
-            print(f"Sin datos climáticos nuevos para {ucp} — se continúa con lo que ya había.")
+        # El CSV llega hasta el pronóstico (futuro): se cuenta desde hoy.
+        desde = min(ultima, pd.Timestamp.today()) - timedelta(days=DIAS_REVISION_CLIMA)
+        fecha_inicio = desde.strftime("%Y-%m-%d")
+    base_url = _pronosticos_base_url()
+    url = f"{base_url}/api/v1/admin/configuracion-interna/cargarVariablesClimaticasxUCPDesdeFecha/{ucp}/{fecha_inicio}"
+    response = requests.get(url)
+    response_json = response.json()
+    # Un mercado nuevo puede no tener clima ingestado todavía (ej. sin
+    # ciudad asociada en jano-proxy) — sin esto, un mercado sin clima
+    # tumbaba TODO el flujo (hourly y diario) con KeyError: 'data' acá.
+    # El pipeline sigue con lo que haya en el CSV (o sin clima) en vez de fallar.
+    if response_json.get("data"):
+        print(f"Clima de {ucp}: {len(response_json['data'])} días recibidos.")
+        regresar_nuevo_csv_clima(response_json, path)
+    else:
+        print(f"Sin datos climáticos para {ucp} — se continúa con lo que ya había.")
 
 
 
