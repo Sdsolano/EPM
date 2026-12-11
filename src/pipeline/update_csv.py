@@ -5,6 +5,19 @@ import requests
 import os
 from pathlib import Path
 
+# Nombres de día en español sin depender del locale del SO: "es_ES.utf8" solo
+# existe en Linux; en macOS el locale se llama "es_ES.UTF-8" y day_name(locale=...)
+# falla con "unsupported locale setting".
+_DIAS_ES = {
+    "Monday": "lunes", "Tuesday": "martes", "Wednesday": "miércoles",
+    "Thursday": "jueves", "Friday": "viernes", "Saturday": "sábado",
+    "Sunday": "domingo",
+}
+
+
+def _dia_semana_es(fechas):
+    return pd.to_datetime(fechas).dt.day_name().map(_DIAS_ES)
+
 # PRONOSTICOS_API_BASE_URL (.env, no versionado) para apuntar al backend
 # local en desarrollo sin tocar el default de producción — se lee dentro de
 # la función (no a nivel de módulo) porque este archivo se importa antes de
@@ -32,7 +45,7 @@ def json_to_csv_power(data_json,ucp_name,archivo,variable="Demanda_Real",clasifi
 
     # --- 7. Obtener día de la semana en español ---
     # Esto devuelve nombres como: Monday→lunes, Tuesday→martes, etc.
-    df["TIPO DIA"] = pd.to_datetime(df["FECHA"]).dt.day_name(locale="es_ES.utf8")
+    df["TIPO DIA"] = _dia_semana_es(df["FECHA"])
 
     # --- 8. Reordenar columnas como tu CSV ---
     final_cols = ['UCP', 'VARIABLE', 'FECHA', 'Clasificador interno', 'TIPO DIA'] + cols_p + ["TOTAL"]
@@ -174,7 +187,7 @@ def json_to_csv_power_diario(data_json, ucp_name, archivo, variable="Demanda_Rea
 
     # Igual que json_to_csv_power: si tipo_dia viene vacío, se recalcula
     # desde la fecha para no dejar el campo crítico en null.
-    dia_semana = pd.to_datetime(df["FECHA"]).dt.day_name(locale="es_ES.utf8")
+    dia_semana = _dia_semana_es(df["FECHA"])
     if "tipo_dia" in df.columns:
         df["TIPO DIA"] = df["tipo_dia"].fillna(dia_semana)
         df.drop(columns=["tipo_dia"], inplace=True)
