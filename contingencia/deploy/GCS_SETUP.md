@@ -1,7 +1,7 @@
 # Backups en Google Cloud Storage — configuración paso a paso
 
 Objetivo: que `backup_empresas.py` suba cada respaldo a un bucket que **el servidor puede escribir pero no
-borrar**, con versionado y borrado automático de lo antiguo.
+leer ni borrar**, con versionado y borrado automático de lo antiguo.
 
 Los comandos se corren en **Cloud Shell** (consola de Google Cloud → icono `>_`) o en cualquier equipo con
 `gcloud` y permisos de administrador del proyecto. Reemplace los valores en MAYÚSCULAS.
@@ -52,7 +52,11 @@ gcloud storage buckets add-iam-policy-binding gs://$BUCKET \
 ```
 
 `objectCreator` permite crear objetos pero **no listar, leer, sobrescribir ni borrar**: si alguien entra al
-servidor no puede destruir los respaldos.
+servidor no puede destruir ni descargar los respaldos.
+
+> El script sube cada archivo con la API JSON de Storage (`storage.objects.create`) y compara el md5 que devuelve
+> Google con el del archivo local. No usa `gcloud storage cp`: antes de subir esa orden consulta si el destino
+> existe (`storage.objects.get`) y con este rol falla con 403.
 
 Para restaurar, use su propia cuenta de administrador (o una cuenta aparte con `roles/storage.objectViewer`).
 
@@ -71,7 +75,7 @@ gcloud compute instances start NOMBRE_VM --zone=ZONA_VM
 Ojo: eso reemplaza la cuenta de servicio que usaba la VM; si la VM necesita otros permisos (logs, otras APIs),
 déselos también a esa cuenta, o use la opción B.
 
-**B. Llave JSON** (si no se puede cambiar la cuenta de la VM). Es una credencial: permiso 600, nunca en el repo.
+**B. Llave JSON** (la opción cuando la VM solo tiene el alcance `devstorage.read_only`: cambiarlo exige apagarla). Es una credencial: permiso 600, nunca en el repo.
 
 ```bash
 gcloud iam service-accounts keys create backup-escritor.json \
@@ -79,8 +83,16 @@ gcloud iam service-accounts keys create backup-escritor.json \
 # copiarla al servidor como /etc/sphaerai/backup-escritor.json (chmod 600) y borrar la copia local
 ```
 
-En el servidor, activarla una sola vez para el usuario que corre el cron:
-`gcloud auth activate-service-account --key-file=/etc/sphaerai/backup-escritor.json`
+En el servidor, activarla una sola vez **en una configuración aparte**, para no reemplazar la cuenta que la VM
+usa para otras cosas, y dejar esa configuración en `/etc/sphaerai/backup.env` para que la use el cron:
+```bash
+export CLOUDSDK_CONFIG=/home/USUARIO/.gcloud-backup
+gcloud auth activate-service-account --key-file=/etc/sphaerai/backup-escritor.json
+echo 'CLOUDSDK_CONFIG=/home/USUARIO/.gcloud-backup' >> /etc/sphaerai/backup.env
+```
+No habilite la API Cloud Resource Manager por el aviso de `gcloud config set project`: no hace falta.
+Borre la llave de Cloud Shell al terminar (`rm backup-escritor.json`) y, si `gcloud compute scp` agregó su llave SSH
+a los metadatos del proyecto, quítela.
 
 ## 6. Activar la subida en el script
 
