@@ -44,7 +44,7 @@ El resultado es **el que devuelve el modelo, sin edición manual ni ajustes**.
 5. **Copia fuera del servidor** (el plan pide el backup en equipos de JM Data Labs):
    `SERVIDOR=usuario@host deploy/traer_backups_local.sh ~/SphaerAI_backups` (diario o semanal), y/o
    `"gcs_bucket": "mi-bucket"` en la configuración para subir a Google Cloud Storage (guía paso a paso en
-   `deploy/GCS_SETUP.md`). Esquema recomendado: servidor (retención corta) + bucket (principal) + copia semanal
+   `deploy/GCS_SETUP.md`; la cuenta del servidor solo escribe, el script sube con la API y verifica el md5). Esquema recomendado: servidor (retención corta) + bucket (principal) + copia semanal
    fuera de Google con `deploy/subir_a_github.sh`.
 6. **Primera corrida de prueba**: `deploy/run_backup.sh` y luego `deploy/run_backup.sh verificar`.
 

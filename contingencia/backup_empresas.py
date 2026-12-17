@@ -24,6 +24,7 @@ Código de salida: 0 todo bien · 1 falló alguna empresa o la verificación · 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import logging
@@ -33,6 +34,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -174,16 +178,71 @@ def aplicar_retencion(destino: Path, diarios: int, semanales: int) -> list[str]:
     return borrados
 
 
-def subir_gcs(carpeta: Path, bucket: str, prefijo: str = "sphaerai-backups") -> None:
-    destino = f"gs://{bucket}/{prefijo}/"  # queda en {prefijo}/<YYYY-MM-DD>/
-    r = subprocess.run(["gcloud", "storage", "cp", "--recursive", str(carpeta), destino], capture_output=True)
+def _token_gcs() -> str:
+    """Token de acceso de la cuenta activa de gcloud (usa CLOUDSDK_CONFIG si está definida)."""
+    r = subprocess.run(["gcloud", "auth", "print-access-token"], capture_output=True)
     if r.returncode != 0:
-        raise RuntimeError(f"No se pudo subir a {destino}: {r.stderr.decode(errors='replace').strip()[:300]}")
+        raise RuntimeError(f"gcloud no entregó token: {r.stderr.decode(errors='replace').strip()[:200]}")
+    return r.stdout.decode().strip()
+
+
+def _md5_base64(ruta: Path) -> str:
+    h = hashlib.md5()
+    with ruta.open("rb") as f:
+        for bloque in iter(lambda: f.read(1 << 20), b""):
+            h.update(bloque)
+    return base64.b64encode(h.digest()).decode()
+
+
+def subir_archivo_gcs(ruta: Path, bucket: str, objeto: str, token: str) -> None:
+    """
+    Sube UN archivo con la API JSON (solo exige storage.objects.create): así el bucket puede darle a
+    la cuenta del servidor el rol «solo escritura» (objectCreator). `gcloud storage cp` no sirve ahí:
+    antes de subir consulta si el destino existe (storage.objects.get) y recibe 403.
+    La respuesta trae el md5; se compara con el del archivo local para confirmar la subida sin poder leerla.
+    """
+    url = (
+        f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(bucket, safe='')}/o"
+        f"?uploadType=media&name={urllib.parse.quote(objeto, safe='')}"
+    )
+    with ruta.open("rb") as f:
+        req = urllib.request.Request(
+            url,
+            data=f,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(ruta.stat().st_size),
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                respuesta = json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            detalle = exc.read().decode(errors="replace")[:200]
+            raise RuntimeError(f"{objeto}: HTTP {exc.code} {detalle}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"{objeto}: {exc.reason}") from exc
+    if respuesta.get("md5Hash") != _md5_base64(ruta):
+        raise RuntimeError(f"{objeto}: el md5 que devolvió Google no coincide con el del archivo local")
+
+
+def subir_gcs(carpeta: Path, bucket: str, prefijo: str = "sphaerai-backups", desde: float = 0.0) -> int:
+    """Sube los archivos de la carpeta del día modificados desde `desde` (los de esta corrida). Devuelve cuántos."""
+    token = _token_gcs()
+    n = 0
+    for ruta in sorted(p for p in carpeta.rglob("*") if p.is_file() and p.stat().st_mtime >= desde):
+        objeto = f"{prefijo}/{carpeta.name}/{ruta.relative_to(carpeta).as_posix()}"
+        subir_archivo_gcs(ruta, bucket, objeto, token)
+        n += 1
+    return n
 
 
 # ───────────────────────── comandos ─────────────────────────
 def cmd_respaldar(cfg: dict, solo: str | None, retencion: bool) -> int:
     destino = Path(cfg["destino"]).expanduser()
+    inicio_corrida = datetime.now().timestamp() - 1
     ts = datetime.now().strftime("%H%M%S")
     carpeta_dia = destino / date.today().isoformat()
     carpeta_dia.mkdir(parents=True, exist_ok=True)
@@ -214,17 +273,29 @@ def cmd_respaldar(cfg: dict, solo: str | None, retencion: bool) -> int:
             fallos += 1
             log.error("modelo: FALLÓ — %s", exc)
 
-    if cfg.get("gcs_bucket"):
+    manifiesto_ruta = carpeta_dia / f"manifiesto_{ts}.json"
+    bucket = cfg.get("gcs_bucket")
+    prefijo = cfg.get("gcs_prefijo", "sphaerai-backups")
+    if bucket and fallos == 0:  # no se sube un respaldo incompleto como si fuera bueno
         try:
-            subir_gcs(carpeta_dia, cfg["gcs_bucket"], cfg.get("gcs_prefijo", "sphaerai-backups"))
-            manifiesto["gcs"] = f"gs://{cfg['gcs_bucket']}"
-            log.info("Subido a gs://%s", cfg["gcs_bucket"])
+            n = subir_gcs(carpeta_dia, bucket, prefijo, inicio_corrida)
+            manifiesto["gcs"] = {"estado": "ok", "bucket": f"gs://{bucket}/{prefijo}/{carpeta_dia.name}/", "archivos": n}
+            log.info("Subido a gs://%s/%s/%s/ (%s archivos, md5 verificado)", bucket, prefijo, carpeta_dia.name, n)
         except RuntimeError as exc:
             manifiesto["gcs"] = {"estado": "error", "detalle": str(exc)}
             fallos += 1
-            log.error("%s", exc)
+            log.error("Subida a Google Cloud Storage FALLÓ — %s", exc)
+    elif bucket:
+        manifiesto["gcs"] = {"estado": "omitido", "detalle": "hubo fallos en el respaldo local"}
+        log.warning("No se sube a Google Cloud Storage: el respaldo local tuvo fallos.")
 
-    (carpeta_dia / f"manifiesto_{ts}.json").write_text(json.dumps(manifiesto, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifiesto_ruta.write_text(json.dumps(manifiesto, ensure_ascii=False, indent=2), encoding="utf-8")
+    if bucket and fallos == 0:  # el manifiesto se escribe después de subir (lleva el resultado); se sube aparte
+        try:
+            subir_archivo_gcs(manifiesto_ruta, bucket, f"{prefijo}/{carpeta_dia.name}/{manifiesto_ruta.name}", _token_gcs())
+        except RuntimeError as exc:
+            fallos += 1
+            log.error("No se pudo subir el manifiesto: %s", exc)
 
     if retencion and fallos == 0:
         r = cfg.get("retencion", {})

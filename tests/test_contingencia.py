@@ -147,3 +147,64 @@ def test_config_rechaza_nombres_peligrosos_y_campos_faltantes(tmp_path):
     ruta.write_text(json.dumps(base))
     with pytest.raises(be.ErrorConfig, match="usuario"):
         be.cargar_config(ruta)
+
+
+# ───────── subida a Google Cloud Storage (solo escritura) ─────────
+class _Resp:
+    def __init__(self, cuerpo: bytes):
+        self._c = cuerpo
+
+    def read(self):
+        return self._c
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fake_urlopen(subidos, md5_falso=None):
+    import base64
+    import hashlib
+    import json
+
+    def fake(req, timeout=0):
+        datos = req.data.read()
+        subidos.append((req.full_url, req.get_header("Authorization"), datos))
+        md5 = md5_falso or base64.b64encode(hashlib.md5(datos).digest()).decode()
+        return _Resp(json.dumps({"md5Hash": md5}).encode())
+
+    return fake
+
+
+def test_subir_gcs_solo_archivos_de_la_corrida_y_con_ruta_completa(tmp_path, monkeypatch):
+    import os
+    import time
+
+    import backup_empresas as be
+
+    carpeta = tmp_path / "2026-12-17"
+    (carpeta / "Afinia").mkdir(parents=True)
+    viejo = carpeta / "Afinia" / "viejo.backup"
+    viejo.write_bytes(b"v")
+    os.utime(viejo, (1, 1))  # de una corrida anterior: no se vuelve a subir (la retención no deja reemplazarlo)
+    (carpeta / "Afinia" / "nuevo.backup").write_bytes(b"datos")
+    subidos = []
+    monkeypatch.setattr(be, "_token_gcs", lambda: "TOKEN")
+    monkeypatch.setattr(be.urllib.request, "urlopen", _fake_urlopen(subidos))
+    n = be.subir_gcs(carpeta, "mi-bucket", "pref", desde=time.time() - 3600)
+    assert n == 1
+    url, auth, datos = subidos[0]
+    assert "/b/mi-bucket/o" in url and "name=pref%2F2026-12-17%2FAfinia%2Fnuevo.backup" in url
+    assert auth == "Bearer TOKEN" and datos == b"datos"
+
+
+def test_subir_gcs_falla_si_el_md5_no_coincide(tmp_path, monkeypatch):
+    import backup_empresas as be
+
+    archivo = tmp_path / "a.backup"
+    archivo.write_bytes(b"x")
+    monkeypatch.setattr(be.urllib.request, "urlopen", _fake_urlopen([], md5_falso="AAAA"))
+    with pytest.raises(RuntimeError, match="md5"):
+        be.subir_archivo_gcs(archivo, "b", "p/a.backup", "T")
