@@ -1,0 +1,28 @@
+{
+  "destino": "/var/backups/sphaerai",
+  "modelos_dir": "/opt/sphaerai/pronosticos_modelos",
+  "retencion": { "diarios": 14, "semanales": 8 },
+  "gcs_bucket": null,
+  "gcs_prefijo": "sphaerai-backups",
+  "empresas": [
+    {
+      "nombre": "Afinia",
+      "host": "localhost",
+      "puerto": 5432,
+      "base": "NOMBRE_DE_LA_BASE",
+      "usuario": "USUARIO_DE_LA_BASE",
+      "password_env": "PGPASSWORD_AFINIA",
+      "ucps": ["Atlantico", "Bolivar"]
+    },
+    {
+      "nombre": "EPM",
+      "host": "localhost",
+      "puerto": 5432,
+      "base": "NOMBRE_DE_LA_BASE",
+      "usuario": "USUARIO_DE_LA_BASE",
+      "password_env": "PGPASSWORD_EPM",
+      "ucps": ["Antioquia"],
+      "contenedor_docker": null
+    }
+  ]
+}

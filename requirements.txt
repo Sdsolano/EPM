@@ -34,3 +34,6 @@ psycopg2-binary>=2.9
 
 # Tests: fastapi.testclient (tests/test_adjustments_router.py)
 httpx>=0.25
+
+# Plan de contingencia: reporte XM en Excel sin la plataforma web
+openpyxl>=3.1

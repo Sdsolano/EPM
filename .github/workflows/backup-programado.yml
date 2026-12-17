@@ -1,0 +1,38 @@
+name: Backup programado (plan de contingencia)
+
+# Corre el respaldo en el servidor por SSH todos los días y falla (queda en rojo)
+# si el backup o la verificación fallan, para enterarse sin revisar logs a mano.
+# Solo actúa si el repositorio tiene la variable BACKUP_HABILITADO = true.
+# Secrets requeridos: BACKUP_SSH_HOST, BACKUP_SSH_USER, BACKUP_SSH_KEY, BACKUP_SSH_KNOWN_HOSTS
+on:
+  schedule:
+    - cron: "15 5 * * *" # 00:15 hora Colombia
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    if: ${{ vars.BACKUP_HABILITADO == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Preparar SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.BACKUP_SSH_KEY }}" > ~/.ssh/id_backup
+          chmod 600 ~/.ssh/id_backup
+          printf '%s\n' "${{ secrets.BACKUP_SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+
+      - name: Respaldar bases y archivos del modelo
+        run: |
+          ssh -i ~/.ssh/id_backup -o StrictHostKeyChecking=yes \
+            "${{ secrets.BACKUP_SSH_USER }}@${{ secrets.BACKUP_SSH_HOST }}" \
+            "/opt/sphaerai/pronosticos_modelos/contingencia/deploy/run_backup.sh"
+
+      - name: Verificar el último respaldo
+        run: |
+          ssh -i ~/.ssh/id_backup -o StrictHostKeyChecking=yes \
+            "${{ secrets.BACKUP_SSH_USER }}@${{ secrets.BACKUP_SSH_HOST }}" \
+            "/opt/sphaerai/pronosticos_modelos/contingencia/deploy/run_backup.sh verificar"

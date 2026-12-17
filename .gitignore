@@ -130,3 +130,8 @@ after_fixes.csv
 /demo_snapshot/
 /static_demo/
 .demo_password.local
+
+# Plan de contingencia: salidas generadas y configuración con datos reales de cada empresa
+contingencia/salidas/
+contingencia/config/*.json
+!contingencia/config/*.example.json
