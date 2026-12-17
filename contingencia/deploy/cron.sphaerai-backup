@@ -1,0 +1,7 @@
+# /etc/cron.d/sphaerai-backup   (hora del servidor; ajuste si está en UTC: 00:00 Colombia = 05:00 UTC)
+# m  h  dom mes dow  usuario    comando
+0   0  *   *   *    sphaerai   /opt/sphaerai/pronosticos_modelos/contingencia/deploy/run_backup.sh >> /var/log/sphaerai-backup.log 2>&1
+30  0  *   *   0    sphaerai   /opt/sphaerai/pronosticos_modelos/contingencia/deploy/run_backup.sh verificar >> /var/log/sphaerai-backup.log 2>&1
+
+# Tercera copia semanal fuera de Google (opcional; requiere llave de escritura al repo privado):
+# 0   2  *   *   0    sphaerai   REPO_URL=git@github.com:ORG/REPO_BACKUPS.git ORIGEN=/var/backups/sphaerai /opt/sphaerai/pronosticos_modelos/contingencia/deploy/subir_a_github.sh >> /var/log/sphaerai-backup.log 2>&1
