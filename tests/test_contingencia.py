@@ -228,3 +228,31 @@ def test_sin_gcloud_el_error_es_claro_y_no_un_traceback(monkeypatch):
     monkeypatch.setattr(be, "RUTAS_GCLOUD", ("/no/existe/gcloud",))
     with pytest.raises(RuntimeError, match="no se encontró gcloud"):
         be._token_gcs()
+
+
+def test_subir_reporte_gcs_sube_la_carpeta_bajo_reportes_ucp_carpeta(tmp_path, monkeypatch):
+    import backup_empresas as be
+    import generar_reporte_contingencia as g
+
+    destino = tmp_path / "20261221_105318"
+    destino.mkdir()
+    (destino / "MCAntioquiaAGTE2112.txt").write_bytes(b"txt")
+    (destino / "manifiesto.json").write_bytes(b"{}")
+    subidos = []
+    monkeypatch.setattr(be, "_token_gcs", lambda: "TOKEN")
+    monkeypatch.setattr(be.urllib.request, "urlopen", _fake_urlopen(subidos))
+    assert g.subir_reporte_gcs(destino, "Antioquia", "mi-bucket") == 2
+    nombres = sorted(u for u, _, _ in subidos)
+    assert all("/b/mi-bucket/o" in u for u in nombres)
+    assert any("name=reportes%2FAntioquia%2F20261221_105318%2Fmanifiesto.json" in u for u in nombres)
+
+
+def test_subir_reporte_gcs_propaga_el_error_si_falta_gcloud(tmp_path, monkeypatch):
+    import backup_empresas as be
+    import generar_reporte_contingencia as g
+
+    (tmp_path / "a.txt").write_bytes(b"x")
+    monkeypatch.setattr(be.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(be, "RUTAS_GCLOUD", ())
+    with pytest.raises(RuntimeError, match="gcloud"):
+        g.subir_reporte_gcs(tmp_path, "Antioquia", "b")

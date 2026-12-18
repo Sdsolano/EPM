@@ -18,6 +18,9 @@ Ejemplos (desde la carpeta pronosticos_modelos/):
 
   # Semana específica (debe ser un lunes)
   python contingencia/generar_reporte_contingencia.py --ucp Antioquia --semana 2026-12-21
+
+  # Además de dejarlo en disco, copiarlo al bucket (reportes/<UCP>/<carpeta>/); usa el bucket de empresas.json
+  python contingencia/generar_reporte_contingencia.py --ucp Antioquia --subir-gcs
 """
 from __future__ import annotations
 
@@ -103,6 +106,30 @@ def _ejecutar_modelo(ucp: str, n_dias: int, fin_datos: str):
     return asyncio.run(api.run_predict_flow(peticion))
 
 
+PREFIJO_REPORTES_GCS = "reportes"
+
+
+def _bucket_configurado() -> str | None:
+    """Bucket de contingencia/config/empresas.json (el mismo de los respaldos), si existe."""
+    cfg = _cargar_json(RAIZ / "contingencia" / "config" / "empresas.json", {})
+    return cfg.get("gcs_bucket") or None
+
+
+def subir_reporte_gcs(destino: Path, ucp: str, bucket: str, prefijo: str = PREFIJO_REPORTES_GCS) -> int:
+    """
+    Sube los archivos de la carpeta del reporte a gs://<bucket>/<prefijo>/<UCP>/<carpeta>/ con la misma
+    función de los respaldos (API JSON, solo exige crear objetos, verifica md5). Devuelve cuántos subió.
+    """
+    from backup_empresas import _token_gcs, subir_archivo_gcs
+
+    token = _token_gcs()
+    n = 0
+    for ruta in sorted(p for p in destino.iterdir() if p.is_file()):
+        subir_archivo_gcs(ruta, bucket, f"{prefijo}/{ucp}/{destino.name}/{ruta.name}", token)
+        n += 1
+    return n
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ucp", required=True, help="Mercado de comercialización, igual que la carpeta data/raw/<UCP>.")
@@ -111,6 +138,15 @@ def main(argv=None) -> int:
     ap.add_argument("--dna", type=Path, help="Archivo DNA de XM (opcional; se suma a la DA). Solo con --medidas.")
     ap.add_argument("--salida", type=Path, default=RAIZ / "contingencia" / "salidas", help="Carpeta de salida.")
     ap.add_argument("--solo-csv", action="store_true", help="Solo el CSV del pronóstico, sin Excel/TXT de XM.")
+    ap.add_argument(
+        "--subir-gcs",
+        nargs="?",
+        const="",
+        metavar="BUCKET",
+        help="Copia el reporte a Google Cloud Storage al terminar. Sin valor usa gcs_bucket de "
+        "contingencia/config/empresas.json. Solo funciona donde esté configurada la cuenta de respaldo (el servidor); "
+        "si falla, el reporte queda igual en disco.",
+    )
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -213,6 +249,19 @@ def main(argv=None) -> int:
     log.info("Reporte listo en %s", destino)
     for a in archivos:
         log.info("  %s", a.name)
+
+    if args.subir_gcs is not None:
+        bucket = args.subir_gcs or _bucket_configurado()
+        if not bucket:
+            log.error("No se subió a la nube: indique el bucket (--subir-gcs BUCKET) o defina gcs_bucket en empresas.json. "
+                      "El reporte quedó en disco.")
+            return 4
+        try:
+            n = subir_reporte_gcs(destino, args.ucp, bucket)
+            log.info("Subido a gs://%s/%s/%s/%s/ (%s archivos, md5 verificado)", bucket, PREFIJO_REPORTES_GCS, args.ucp, destino.name, n)
+        except (RuntimeError, OSError) as exc:
+            log.error("No se pudo subir a la nube (%s). El reporte quedó en disco: %s", exc, destino)
+            return 4
     return 0
 
 

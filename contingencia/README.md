@@ -78,6 +78,10 @@ python contingencia/generar_reporte_contingencia.py --ucp Antioquia
 # Semana específica (debe ser lunes) o solo el CSV del modelo
 python contingencia/generar_reporte_contingencia.py --ucp Antioquia --semana 2026-12-21
 python contingencia/generar_reporte_contingencia.py --ucp Antioquia --solo-csv
+
+# Además, copiar el reporte al bucket (gs://<bucket>/reportes/<UCP>/<carpeta>/). Usa gcs_bucket de empresas.json.
+# En el servidor cargar antes la cuenta de respaldo:  set -a; . /etc/sphaerai/backup.env; set +a
+python contingencia/generar_reporte_contingencia.py --ucp Antioquia --subir-gcs
 ```
 
 Salida en `contingencia/salidas/<UCP>/<lunes>_<hora>/`:
