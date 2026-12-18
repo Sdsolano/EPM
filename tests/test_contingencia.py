@@ -208,3 +208,23 @@ def test_subir_gcs_falla_si_el_md5_no_coincide(tmp_path, monkeypatch):
     monkeypatch.setattr(be.urllib.request, "urlopen", _fake_urlopen([], md5_falso="AAAA"))
     with pytest.raises(RuntimeError, match="md5"):
         be.subir_archivo_gcs(archivo, "b", "p/a.backup", "T")
+
+
+def test_gcloud_se_busca_en_rutas_habituales_cuando_cron_no_trae_snap_en_el_path(tmp_path, monkeypatch):
+    import backup_empresas as be
+
+    falso = tmp_path / "gcloud"
+    falso.write_text("#!/bin/sh\nexit 0\n")
+    falso.chmod(0o755)
+    monkeypatch.setattr(be.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(be, "RUTAS_GCLOUD", (str(tmp_path / "no-existe"), str(falso)))
+    assert be._ruta_gcloud() == str(falso)
+
+
+def test_sin_gcloud_el_error_es_claro_y_no_un_traceback(monkeypatch):
+    import backup_empresas as be
+
+    monkeypatch.setattr(be.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(be, "RUTAS_GCLOUD", ("/no/existe/gcloud",))
+    with pytest.raises(RuntimeError, match="no se encontró gcloud"):
+        be._token_gcs()
