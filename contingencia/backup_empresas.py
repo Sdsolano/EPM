@@ -178,9 +178,26 @@ def aplicar_retencion(destino: Path, diarios: int, semanales: int) -> list[str]:
     return borrados
 
 
+RUTAS_GCLOUD = ("/snap/bin/gcloud", "/usr/bin/gcloud", "/usr/local/bin/gcloud", "/usr/lib/google-cloud-sdk/bin/gcloud")
+
+
+def _ruta_gcloud() -> str:
+    """cron corre con un PATH mínimo (sin /snap/bin): además del PATH se prueban las rutas habituales."""
+    encontrado = shutil.which("gcloud")
+    if encontrado:
+        return encontrado
+    for ruta in RUTAS_GCLOUD:
+        if os.path.isfile(ruta) and os.access(ruta, os.X_OK):
+            return ruta
+    raise RuntimeError("no se encontró gcloud (ni en el PATH ni en " + ", ".join(RUTAS_GCLOUD) + ")")
+
+
 def _token_gcs() -> str:
     """Token de acceso de la cuenta activa de gcloud (usa CLOUDSDK_CONFIG si está definida)."""
-    r = subprocess.run(["gcloud", "auth", "print-access-token"], capture_output=True)
+    try:
+        r = subprocess.run([_ruta_gcloud(), "auth", "print-access-token"], capture_output=True)
+    except OSError as exc:
+        raise RuntimeError(f"no se pudo ejecutar gcloud: {exc}") from exc
     if r.returncode != 0:
         raise RuntimeError(f"gcloud no entregó token: {r.stderr.decode(errors='replace').strip()[:200]}")
     return r.stdout.decode().strip()
@@ -281,7 +298,7 @@ def cmd_respaldar(cfg: dict, solo: str | None, retencion: bool) -> int:
             n = subir_gcs(carpeta_dia, bucket, prefijo, inicio_corrida)
             manifiesto["gcs"] = {"estado": "ok", "bucket": f"gs://{bucket}/{prefijo}/{carpeta_dia.name}/", "archivos": n}
             log.info("Subido a gs://%s/%s/%s/ (%s archivos, md5 verificado)", bucket, prefijo, carpeta_dia.name, n)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             manifiesto["gcs"] = {"estado": "error", "detalle": str(exc)}
             fallos += 1
             log.error("Subida a Google Cloud Storage FALLÓ — %s", exc)
@@ -293,7 +310,7 @@ def cmd_respaldar(cfg: dict, solo: str | None, retencion: bool) -> int:
     if bucket and fallos == 0:  # el manifiesto se escribe después de subir (lleva el resultado); se sube aparte
         try:
             subir_archivo_gcs(manifiesto_ruta, bucket, f"{prefijo}/{carpeta_dia.name}/{manifiesto_ruta.name}", _token_gcs())
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             fallos += 1
             log.error("No se pudo subir el manifiesto: %s", exc)
 
