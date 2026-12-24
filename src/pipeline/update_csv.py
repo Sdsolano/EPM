@@ -3,6 +3,9 @@ import json
 from datetime import datetime, timedelta
 import requests
 import os
+import shutil
+import time
+import uuid
 from pathlib import Path
 
 # Nombres de día en español sin depender del locale del SO: "es_ES.utf8" solo
@@ -25,6 +28,73 @@ def _dia_semana_es(fechas):
 def _pronosticos_base_url():
     return os.getenv("PRONOSTICOS_API_BASE_URL", "https://pronosticos.jmdatalabs.co")
 
+# (conexión, lectura): lectura holgada porque la carga completa desde 2005 es grande.
+TIMEOUT_API = (10, 300)
+# Días hacia atrás (desde el último guardado, sin pasar de hoy) que se vuelven
+# a pedir de demanda, para recoger correcciones de la fuente.
+DIAS_REVISION_DEMANDA = 180
+
+
+def _fecha_inicio(fechas, dias):
+    # No basta pedir desde la última fecha guardada: las correcciones de días
+    # anteriores nunca llegarían. Sin datos guardados se pide todo.
+    ultima = pd.to_datetime(fechas).max()
+    if pd.isna(ultima):
+        return "2005-11-06"
+    # El CSV puede llegar a fechas futuras: se cuenta desde hoy.
+    return (min(ultima, pd.Timestamp.today()) - timedelta(days=dias)).strftime("%Y-%m-%d")
+
+
+def _reemplazar(origen, destino, intentos=5):
+    # En Windows os.replace falla mientras otra petición está leyendo el destino.
+    for intento in range(intentos):
+        try:
+            return os.replace(origen, destino)
+        except PermissionError:
+            if intento == intentos - 1:
+                raise
+            time.sleep(0.2)
+
+
+def _guardar_csv(df, ruta):
+    # Escritura atómica: si algo falla a medias, el archivo original queda intacto.
+    ruta = Path(ruta)
+    temporal = ruta.with_name(f".{ruta.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        df.to_csv(temporal, index=False)  # permisos normales de un archivo nuevo
+        if ruta.exists():
+            shutil.copymode(ruta, temporal)
+        _reemplazar(temporal, ruta)
+    finally:
+        temporal.unlink(missing_ok=True)
+
+
+def _fusionar_demanda(df, archivo, cols_valor):
+    # Lo recién descargado reemplaza lo guardado por FECHA (la fuente corrige
+    # datos hacia atrás), pero un nulo de la API no borra un valor guardado.
+    viejo = pd.read_csv(archivo)
+    viejo["FECHA"] = pd.to_datetime(viejo["FECHA"]).dt.date
+    viejo = viejo.drop_duplicates(subset=["FECHA"])
+    df = df.drop_duplicates(subset=["FECHA"], keep="last").set_index("FECHA")
+    anterior = viejo.set_index("FECHA").reindex(df.index)
+    guardado = anterior[cols_valor].apply(pd.to_numeric, errors="coerce")
+    df[cols_valor] = df[cols_valor].apply(pd.to_numeric).fillna(guardado)
+    # Columnas que solo existen en el archivo (la API no las trae) se conservan.
+    for col in anterior.columns.difference(df.columns).drop("TOTAL", errors="ignore"):
+        df[col] = anterior[col]
+    # Deja rastro de qué días guardados cambian (p. ej. una carga manual de XM).
+    cambia = guardado.notna().any(axis=1) & ((df[cols_valor] - guardado).abs() > 1e-6).any(axis=1)
+    if cambia.any():
+        print(f"La fuente cambió {int(cambia.sum())} días ya guardados: "
+              f"{', '.join(str(f) for f in df.index[cambia])}")
+    # En horario TOTAL no viene de la API: se suma después del relleno.
+    if "TOTAL" not in cols_valor:
+        df["TOTAL"] = df[cols_valor].sum(axis=1)
+    df_final = pd.concat([viejo, df.reset_index()], axis=0, ignore_index=True)
+    df_final = df_final.drop_duplicates(subset=["FECHA"], keep="last").sort_values("FECHA")
+    _guardar_csv(df_final, archivo)
+
+
 #-- 1. Función para convertir JSON a CSV y guardarlo ---
 def json_to_csv_power(data_json,ucp_name,archivo,variable="Demanda_Real",clasificador="NORMAL"):
     df = pd.DataFrame(data_json["data"])
@@ -34,56 +104,42 @@ def json_to_csv_power(data_json,ucp_name,archivo,variable="Demanda_Real",clasifi
     # --- 4. Renombrar p1..p24 a P1..P24 ---
     df.rename(columns={f"p{i}": f"P{i}" for i in range(1, 25)}, inplace=True)
 
-    # --- 5. Calcular TOTAL ---
     cols_p = [f"P{i}" for i in range(1, 25)]
-    df["TOTAL"] = df[cols_p].sum(axis=1)
 
-    # --- 6. Crear columnas que no estaban en el JSON ---
+    # --- 5. Crear columnas que no estaban en el JSON ---
     df["UCP"] = ucp_name
     df["VARIABLE"] = variable
     df["Clasificador interno"] = clasificador
 
-    # --- 7. Obtener día de la semana en español ---
+    # --- 6. Obtener día de la semana en español ---
     # Esto devuelve nombres como: Monday→lunes, Tuesday→martes, etc.
     df["TIPO DIA"] = _dia_semana_es(df["FECHA"])
 
-    # --- 8. Reordenar columnas como tu CSV ---
-    final_cols = ['UCP', 'VARIABLE', 'FECHA', 'Clasificador interno', 'TIPO DIA'] + cols_p + ["TOTAL"]
-    df2 = df[final_cols]
-    #df2 el generado del json, se le pega a df1 que es el historico original
-    df1=pd.read_csv(archivo)
-    df1["FECHA"] = pd.to_datetime(df1["FECHA"]).dt.date
-    df_final = pd.concat([df1, df2], axis=0, ignore_index=True)
-    df_final.drop_duplicates(subset=['FECHA'],inplace=True)
-    # --- 7. Guardar CSV ---
-    df_final.to_csv(archivo, index=False)
+    # --- 7. Fusionar con el histórico y guardar (calcula TOTAL) ---
+    final_cols = ['UCP', 'VARIABLE', 'FECHA', 'Clasificador interno', 'TIPO DIA'] + cols_p
+    _fusionar_demanda(df[final_cols], archivo, cols_p)
 
     print("CSV generado correctamente.")
-#-- 2. Función para solicitar datos y generar CSV ---
-def regresar_nuevo_csv(ucp):
-    
 
-    path = Path(__file__).resolve().parent.parent.parent / "data" / "raw" / ucp / "datos.csv"
+#-- 2. Función para solicitar datos y generar CSV ---
+def _actualizar_demanda(ucp, nombre_csv, endpoint, convertir):
+    path = Path(__file__).resolve().parent.parent.parent / "data" / "raw" / ucp / nombre_csv
 
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         df=pd.DataFrame([],columns=["UCP","VARIABLE","FECHA","Clasificador interno","TIPO DIA"]+[f'P{i}' for i in range(1,25)]+["TOTAL"])
-        df.to_csv(path, index=False)
-        base_url = _pronosticos_base_url()
-        url = f"{base_url}/api/v1/admin/configuracion-interna/cargarPeriodosxUCPDesdeFecha/{ucp}/2005-11-06"
-        response = requests.get(url)
-        print(response.json())
-        json_to_csv_power(response.json(),ucp,path)
-    else:
-        df=pd.read_csv(path)
-        fecha_inicio=df['FECHA'].max()
-        if not fecha_inicio or pd.isna(fecha_inicio):
-            fecha_inicio='2005-11-06'
-        base_url = _pronosticos_base_url()
-        url = f"{base_url}/api/v1/admin/configuracion-interna/cargarPeriodosxUCPDesdeFecha/{ucp}/{fecha_inicio}"
-        response = requests.get(url)
-        print(response.json())
-        json_to_csv_power(response.json(),ucp,path)
+        _guardar_csv(df, path)
+
+    fecha_inicio = _fecha_inicio(pd.read_csv(path)["FECHA"], DIAS_REVISION_DEMANDA)
+    base_url = _pronosticos_base_url()
+    url = f"{base_url}/api/v1/admin/configuracion-interna/{endpoint}/{ucp}/{fecha_inicio}"
+    response = requests.get(url, timeout=TIMEOUT_API)
+    response_json = response.json()
+    print(f"Demanda de {ucp} desde {fecha_inicio}: {len(response_json.get('data') or [])} días recibidos.")
+    convertir(response_json, ucp, path)
+
+def regresar_nuevo_csv(ucp):
+    _actualizar_demanda(ucp, "datos.csv", "cargarPeriodosxUCPDesdeFecha", json_to_csv_power)
 #-- 3. Función para solicitar datos climáticos, pasar de json a CSV y guardarlo---
 def regresar_nuevo_csv_clima(response_json,ruta):
     df = pd.DataFrame(response_json["data"])
@@ -110,7 +166,7 @@ def regresar_nuevo_csv_clima(response_json,ruta):
     # guardado (jano-proxy corrige datos hacia atrás). last() toma el último
     # valor no nulo, así un hueco en la API no borra un dato que ya teníamos.
     df_concat= df_concat.groupby(["fecha","periodo"], as_index=False).last()
-    df_concat.to_csv(ruta, index=False)
+    _guardar_csv(df_concat, ruta)
 # Días hacia atrás (desde el último guardado, sin pasar de hoy) que se vuelven
 # a pedir, para recoger correcciones de datos ya descargados.
 DIAS_REVISION_CLIMA = 180
@@ -122,20 +178,12 @@ def req_clima_api(ucp):
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         df=pd.DataFrame(columns=["fecha","periodo","p_t","p_h","p_v","p_i"])
-        df.to_csv(path, index=False)
+        _guardar_csv(df, path)
 
-    # No basta pedir desde la última fecha guardada: las correcciones de días
-    # anteriores nunca llegarían. Sin datos guardados se pide todo.
-    ultima = pd.to_datetime(pd.read_csv(path)["fecha"]).max()
-    if pd.isna(ultima):
-        fecha_inicio = "2005-11-06"
-    else:
-        # El CSV llega hasta el pronóstico (futuro): se cuenta desde hoy.
-        desde = min(ultima, pd.Timestamp.today()) - timedelta(days=DIAS_REVISION_CLIMA)
-        fecha_inicio = desde.strftime("%Y-%m-%d")
+    fecha_inicio = _fecha_inicio(pd.read_csv(path)["fecha"], DIAS_REVISION_CLIMA)
     base_url = _pronosticos_base_url()
     url = f"{base_url}/api/v1/admin/configuracion-interna/cargarVariablesClimaticasxUCPDesdeFecha/{ucp}/{fecha_inicio}"
-    response = requests.get(url)
+    response = requests.get(url, timeout=TIMEOUT_API)
     response_json = response.json()
     # Un mercado nuevo puede no tener clima ingestado todavía (ej. sin
     # ciudad asociada en jano-proxy) — sin esto, un mercado sin clima
@@ -195,38 +243,12 @@ def json_to_csv_power_diario(data_json, ucp_name, archivo, variable="Demanda_Rea
         df["TIPO DIA"] = dia_semana
 
     final_cols = ['UCP', 'VARIABLE', 'FECHA', 'Clasificador interno', 'TIPO DIA'] + cols_p + ["TOTAL"]
-    df2 = df[final_cols]
-
-    df1 = pd.read_csv(archivo)
-    df1["FECHA"] = pd.to_datetime(df1["FECHA"]).dt.date
-    df_final = pd.concat([df1, df2], axis=0, ignore_index=True)
-    df_final.drop_duplicates(subset=['FECHA'], inplace=True)
-    df_final.to_csv(archivo, index=False)
+    _fusionar_demanda(df[final_cols], archivo, ["TOTAL"])
 
     print("CSV diario generado correctamente.")
 
 def regresar_nuevo_csv_diario(ucp):
-    path = Path(__file__).resolve().parent.parent.parent / "data" / "raw" / ucp / "datos_diario.csv"
-
-    if not os.path.exists(path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        df = pd.DataFrame([], columns=["UCP", "VARIABLE", "FECHA", "Clasificador interno", "TIPO DIA"] + [f'P{i}' for i in range(1, 25)] + ["TOTAL"])
-        df.to_csv(path, index=False)
-        base_url = _pronosticos_base_url()
-        url = f"{base_url}/api/v1/admin/configuracion-interna/cargarDemandaDiariaPorUCPDesdeFecha/{ucp}/2005-11-06"
-        response = requests.get(url)
-        print(response.json())
-        json_to_csv_power_diario(response.json(), ucp, path)
-    else:
-        df = pd.read_csv(path)
-        fecha_inicio = df['FECHA'].max()
-        if not fecha_inicio or pd.isna(fecha_inicio):
-            fecha_inicio = '2005-11-06'
-        base_url = _pronosticos_base_url()
-        url = f"{base_url}/api/v1/admin/configuracion-interna/cargarDemandaDiariaPorUCPDesdeFecha/{ucp}/{fecha_inicio}"
-        response = requests.get(url)
-        print(response.json())
-        json_to_csv_power_diario(response.json(), ucp, path)
+    _actualizar_demanda(ucp, "datos_diario.csv", "cargarDemandaDiariaPorUCPDesdeFecha", json_to_csv_power_diario)
 
 def full_update_csv_diario(ucp):
     regresar_nuevo_csv_diario(ucp)
