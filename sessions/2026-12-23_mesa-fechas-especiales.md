@@ -68,3 +68,10 @@ El usuario reportó que la Mesa trata el 24 y el 31 como días normales. Plan ap
   mostrada, el mock de aprendizaje usa el tipo de día del calendario, chip del stepper con un solo campo.
 - Verificación: `pytest tests/` 1193 pasan, 19 omitidos. Pantalla: `tsc -b` 177 errores (igual que la base),
   eslint de los archivos tocados sin errores, `vite build` correcto. Proxy sin cambios en esta pasada.
+
+## Despliegue (2026-12-23, 22:00 hora Colombia)
+- Ramas subidas y avanzadas a `test` en los tres repos: EPM `86d789f` (antes `4a07f95`), sphere_backend `12456a4` (antes `d3a6503`), Sphere `0735304` (antes `2e0ebba`).
+- Servidor: intermedio y cálculo actualizados y reiniciados (health 200). Pantalla publicada; copia anterior en `sphaerai.jmdatalabs.co.bak-20261223`.
+- Vista previa en el servidor: Antioquia aplica 24/12 (29 471), 31/12 (27 962) y 2/1. Atlántico aplica 31/12 y 2/1; la semana del 21/12 no admite vista previa sin pronóstico emitido (ya tiene datos reales).
+- Sin probar: la pantalla con sesión iniciada.
+- Visto de paso: la búsqueda de eventos falla porque el modelo `gpt-5-mini` fue retirado.
