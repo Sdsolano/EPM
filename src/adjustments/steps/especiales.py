@@ -1,17 +1,35 @@
 """
-Paso 5 — `especiales` (orden 4, entre `forma` y `control`): detecta y (solo si
-se activa) corrige días especiales.
+Paso 5 — `especiales` (orden 4, entre `forma` y `control`): detecta y corrige
+días especiales. 24/12, 31/12 y 2/1 se aplican solos; el resto solo si se activa.
 
 Días especiales detectados en la semana objetivo:
 - Semana Santa: Domingo de Ramos .. Domingo de Resurrección (`analogos.es_semana_santa`).
-- 24 y 31 de diciembre.
+- 24 y 31 de diciembre y 2 de enero ("fechas fijas").
 - Post-festivo: día laboral o sábado cuyo día anterior es festivo. El motivo se
   confirma con el descriptor real del día (`analogos.descriptor_dia`), que puede
   clasificarlo como `despues` (p. ej. martes tras lunes festivo) o como `puente`
   (p. ej. viernes tras jueves festivo, sábado tras viernes festivo).
 
 Por día se registra un único `motivo` (`semana_santa` | `24_dic` | `31_dic` |
-`post_festivo`), con prioridad en ese orden.
+`02_ene` | `post_festivo`), con prioridad en ese orden. Excepción: un 2/1
+posterior a festivo que no se va a fijar solo (`fechas_fijas=false` o sin
+historia o base) es `post_festivo`, con sus filtros.
+
+Fechas fijas (`fechas_fijas=true`, default)
+-------------------------------------------
+24/12, 31/12 y 2/1 toman el 100 % de la energía y la forma de
+`src.prediction.fechas_especiales.calcular` (base reciente × factor de esa
+fecha, acotado a [0.70, 1.00]), sin importar `aplicar`, `alpha` ni `ancla`, que
+solo gobiernan el resto. Cuentan en `dias_ajustados` (el control no los lee como
+desvío) y emiten el warning `FECHA_ESPECIAL_APLICADA` (en fin de semana el
+mensaje dice cuántas muestras tiene el factor y su rango). Los días editados a mano
+(en este paso o antes) no cuentan como automáticos.
+Si no se puede aplicar solo, el día sigue el flujo de sugerencia con
+`factor_estimado` en su diagnóstico y una info:
+`FECHA_ESPECIAL_SIN_HISTORIA` (menos de 2 años anteriores) o
+`FECHA_ESPECIAL_SIN_SEMANAS` (warning: faltan semanas recientes para la base).
+`FECHA_ESPECIAL_BASE_ATRASADA` (warning) avisa que el histórico va atrasado y la
+base es más vieja de lo esperado. Con `fechas_fijas=false` son como los demás.
 
 Elecciones sugeridas por IA (`ctx.extras["eventos"]`, 4D)
 ---------------------------------------------------------
@@ -66,6 +84,7 @@ from src.adjustments import analogos as buscador
 from src.adjustments.data import (
     TIPO_LABORAL,
     TIPO_SABADO,
+    curvas_reales,
     dias_semana,
     energia_curva,
     energia_diaria,
@@ -74,10 +93,11 @@ from src.adjustments.data import (
 )
 from src.adjustments.steps import _analogos, _params, nivel
 from src.adjustments.types import Alert, Curves, RunContext, StepResult, validar_curva
+from src.prediction import fechas_especiales
 
-MOTIVOS = ("semana_santa", "24_dic", "31_dic", "post_festivo")
+MOTIVOS = ("semana_santa", "24_dic", "31_dic", "02_ene", "post_festivo")
 MOTIVO_ELECCIONES_IA = "elecciones_ia"
-DEFAULTS: Dict[str, Any] = {"aplicar": False, "alpha": 0.25, "ancla": "actual"}
+DEFAULTS: Dict[str, Any] = {"aplicar": False, "alpha": 0.25, "ancla": "actual", "fechas_fijas": True}
 _DEFAULTS_ANALOGOS: Dict[str, Any] = {
     "ancla": "actual",
     "analogos": None,
@@ -87,6 +107,7 @@ FILTROS_MOTIVO: Dict[str, Dict[str, Any]] = {
     "semana_santa": {"semana_santa": True, "dia_semana": "auto"},
     "24_dic": {"meses": [12], "dia_semana": "auto"},
     "31_dic": {"meses": [12], "dia_semana": "auto"},
+    "02_ene": {"meses": [1], "dia_semana": "auto"},
 }
 _RELACIONES_POST_FESTIVO = ("despues", "puente")
 _RE_ELECCIONES = re.compile(
@@ -96,32 +117,32 @@ _RE_ELECCIONES = re.compile(
 
 def validar_params(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    aplicar: bool. alpha: número finito en [0, 1]. ancla: "actual" | "analogos".
+    aplicar, fechas_fijas: bool. alpha: número finito en [0, 1]. ancla: "actual" | "analogos".
     analogos / filtros_analogos: ver `_analogos.separar` (solo se devuelven si
     difieren de su default None).
     """
     resto, extra_analogos = _analogos.separar("especiales", params, _DEFAULTS_ANALOGOS)
     p = _params.completar("especiales", DEFAULTS, resto)
     p["aplicar"] = _params.booleano("especiales", "aplicar", p["aplicar"])
+    p["fechas_fijas"] = _params.booleano("especiales", "fechas_fijas", p["fechas_fijas"])
     p["alpha"] = _params.numero("especiales", "alpha", p["alpha"], minimo=0.0, maximo=1.0)
     p.update(extra_analogos)
     return p
 
 
-def _motivo(d: date, festivos: set, desc: Dict[str, Any]) -> Optional[str]:
+def _motivo(d: date, festivos: set, desc: Dict[str, Any], fija_aplicable: bool) -> Optional[str]:
     if buscador.es_semana_santa(d):
         return "semana_santa"
-    if d.month == 12 and d.day == 24:
-        return "24_dic"
-    if d.month == 12 and d.day == 31:
-        return "31_dic"
-    if (
+    fija = fechas_especiales.motivo_fecha(d)
+    post_festivo = (
         tipo_dia(d, festivos) in (TIPO_LABORAL, TIPO_SABADO)
         and iso(d - timedelta(days=1)) in festivos
         and desc.get("relacion_festivo") in _RELACIONES_POST_FESTIVO
-    ):
-        return "post_festivo"
-    return None
+    )
+    # un 2/1 posterior a festivo que no se fija solo sigue siendo un post-festivo
+    if fija is not None and (fija != "02_ene" or fija_aplicable or not post_festivo):
+        return fija
+    return "post_festivo" if post_festivo else None
 
 
 def _normalizar_texto(texto: Any) -> str:
@@ -238,6 +259,150 @@ def _entrada_preservada(motivo: str, curva: Optional[List[float]], alpha: float)
     }
 
 
+def _entrada_fecha_fija(
+    res: Dict[str, Any], curva: Optional[List[float]]
+) -> Dict[str, Any]:
+    """Diagnóstico de un día de fecha fija aplicado al 100 %."""
+    return {
+        "motivo": res["motivo"],
+        "E_previa": energia_curva(curva),
+        "E_objetivo": res["energia"],
+        "E_final": res["energia"],
+        "alpha": 1.0,
+        "alpha_efectivo": 1.0,
+        "ratio": res["factor"],
+        "ancla": None,
+        "regla": "fecha_especial",
+        "analogos": [],
+        "fechas_fuente": list(res["fechas_fuente"]),
+        "formas_fuente": list(res["fechas_forma"]),
+        "seleccion": None,
+        "pesos": None,
+        "aplicado": True,
+        "automatico": True,
+        "factor": res["factor"],
+        "factor_estimado": res["factor_estimado"],
+        "factor_recortado": res["recortado"],
+        "muestras": res["muestras"],
+        "factor_min": res["factor_min"],
+        "factor_max": res["factor_max"],
+        "energia_base_fecha": res["energia_base"],
+        "fechas_base": list(res["fechas_base"]),
+        "anios_fuente": list(res["anios"]),
+        "ultimo_dato": res["ultimo_dato"],
+    }
+
+
+def _info_fecha_fija(res: Dict[str, Any]) -> Dict[str, Any]:
+    """Factor estimado de una fecha fija que no se aplica sola (queda como sugerencia)."""
+    return {
+        "automatico": False,
+        "factor_estimado": res["factor_estimado"],
+        "muestras": res["muestras"],
+        "factor_min": res["factor_min"],
+        "factor_max": res["factor_max"],
+        "energia_base_fecha": res["energia_base"],
+        "anios_fuente": list(res["anios"]),
+        "ultimo_dato": res["ultimo_dato"],
+    }
+
+
+def _alertas_fecha_fija(evaluadas: Dict[str, Dict[str, Any]], automaticos: List[str]) -> List[Alert]:
+    """Avisos de las fechas fijas: aplicadas, sin años, sin semanas recientes y base atrasada."""
+    claves = ("motivo", "factor", "factor_estimado", "muestras", "factor_min", "factor_max",
+              "energia_base_fecha", "anios_fuente", "ultimo_dato")
+
+    def alerta(nivel: str, codigo: str, mensaje: str, fechas: List[str]) -> Alert:
+        por_fecha = {}
+        for f in fechas:
+            res = evaluadas[f]
+            datos = {**res, "energia_base_fecha": res["energia_base"], "anios_fuente": res["anios"]}
+            por_fecha[f] = {k: datos[k] for k in claves}
+        return Alert(nivel=nivel, codigo=codigo, mensaje=mensaje, fechas=fechas, detalle={"por_fecha": por_fecha})
+
+    def estimados(fechas: List[str]) -> str:
+        return ", ".join(
+            f"{f}: {evaluadas[f]['factor_estimado']:.3f}" for f in fechas
+            if evaluadas[f]["factor_estimado"] is not None
+        )
+
+    def de_estado(estado: str) -> List[str]:
+        return sorted(f for f, r in evaluadas.items() if r["estado"] == estado)
+
+    alerts: List[Alert] = []
+    if automaticos:
+        mensaje = ("Se ajustaron solas las fechas especiales (24/12, 31/12, 2/1) con lo observado "
+                   "en años anteriores; revisa el resultado antes de aprobar")
+        if any(evaluadas[f]["recortado"] for f in automaticos):
+            mensaje += (f". Algún factor se recortó al rango {fechas_especiales.FACTOR_MIN:.2f}"
+                        f"-{fechas_especiales.FACTOR_MAX:.2f}")
+        # en fin de semana se mezclan sábados y domingos y hay pocas muestras: decir cuántas y su rango
+        finde = "; ".join(
+            f"{f}: {r['muestras']} muestras, factores {r['factor_min']:.3f} a {r['factor_max']:.3f}"
+            for f, r in ((f, evaluadas[f]) for f in sorted(automaticos))
+            if date.fromisoformat(f).weekday() >= 5
+        )
+        if finde:
+            mensaje += f". Fin de semana ({finde})"
+        alerts.append(alerta("warning", "FECHA_ESPECIAL_APLICADA", mensaje, sorted(automaticos)))
+    sin_anios = de_estado(fechas_especiales.ESTADO_POCOS_ANIOS)
+    if sin_anios:
+        texto = estimados(sin_anios)
+        mensaje = (f"Faltan años anteriores (mínimo {fechas_especiales.MIN_ANIOS}) para ajustar solas "
+                   "algunas fechas especiales; quedan como sugerencia")
+        if texto:
+            mensaje += f" (factor estimado {texto})"
+        alerts.append(alerta("info", "FECHA_ESPECIAL_SIN_HISTORIA", mensaje, sin_anios))
+    sin_semanas = de_estado(fechas_especiales.ESTADO_SIN_SEMANAS)
+    if sin_semanas:
+        ultimo = max(evaluadas[f]["ultimo_dato"] or "" for f in sin_semanas) or "ninguno"
+        mensaje = ("Faltan semanas recientes para calcular la base de algunas fechas especiales "
+                   f"(último dato: {ultimo}); quedan como sugerencia")
+        texto = estimados(sin_semanas)
+        if texto:
+            mensaje += f" (factor estimado {texto})"
+        alerts.append(alerta("warning", "FECHA_ESPECIAL_SIN_SEMANAS", mensaje, sin_semanas))
+    atrasadas = sorted(f for f in automaticos if evaluadas[f]["base_atrasada"])
+    if atrasadas:
+        ultimo = max(evaluadas[f]["ultimo_dato"] for f in atrasadas)
+        alerts.append(alerta(
+            "warning", "FECHA_ESPECIAL_BASE_ATRASADA",
+            f"El histórico va atrasado (último dato: {ultimo}): la base de las fechas especiales "
+            "es más antigua de lo esperado",
+            atrasadas,
+        ))
+    return alerts
+
+
+def quitar_automaticos(result: StepResult, fechas: Iterable[str]) -> None:
+    """
+    Saca de lo "automático" los días editados a mano en este paso (diagnóstico y
+    alertas). `dias_ajustados` se conserva: es la línea base del control.
+    """
+    editadas = set(fechas)
+    diag = result.diagnostics
+    for f in editadas & set(diag.get("dias_automaticos") or []):
+        diag["dias"][f] = {**diag["dias"][f], "automatico": False, "editado": True}
+    if "dias_automaticos" in diag:
+        diag["dias_automaticos"] = [f for f in diag["dias_automaticos"] if f not in editadas]
+    codigos = ("FECHA_ESPECIAL_APLICADA", "FECHA_ESPECIAL_SIN_HISTORIA", "FECHA_ESPECIAL_SIN_SEMANAS",
+               "FECHA_ESPECIAL_BASE_ATRASADA", "ESPECIALES_SUGERIDOS")
+    alertas: List[Alert] = []
+    for a in result.alerts:
+        if a.codigo not in codigos or not editadas & set(a.fechas):
+            alertas.append(a)
+            continue
+        quedan = [f for f in a.fechas if f not in editadas]
+        if not quedan:
+            continue
+        detalle = dict(a.detalle or {})
+        for clave in ("por_fecha", "motivos"):
+            if clave in detalle:
+                detalle[clave] = {f: v for f, v in detalle[clave].items() if f not in editadas}
+        alertas.append(Alert(a.nivel, a.codigo, a.mensaje, quedan, detalle))
+    result.alerts = alertas
+
+
 def step(
     ctx: RunContext,
     prev: Curves,
@@ -256,6 +421,9 @@ def step(
     evidencias_nivel = nivel.evidencias(ctx) if ancla == "actual" else {}
     protegidas = {str(f)[:10] for f in (fechas_editadas or ())}
     elecciones = _eventos_elecciones(ctx)
+    fechas_fijas = p["fechas_fijas"]
+    hay_fijas = fechas_fijas and any(fechas_especiales.motivo_fecha(d) for d in dias_semana(ctx.semana_inicio))
+    reales = curvas_reales(ctx.historico) if hay_fijas else {}
 
     curves: Curves = {f: list(v) for f, v in prev.items()}
     por_dia: Dict[str, Dict[str, Any]] = {}
@@ -263,12 +431,20 @@ def step(
     sin_evidencia: List[str] = []
     ajustados: List[str] = []
     preservados: List[str] = []
+    automaticos: List[str] = []
+    evaluadas: Dict[str, Dict[str, Any]] = {}
     dias_elecciones: List[str] = []
 
     for d in dias_semana(ctx.semana_inicio):
         f = iso(d)
         desc = buscador.descriptor_dia(d, festivos)
-        motivo = _motivo(d, festivos, desc)
+        res = (
+            fechas_especiales.evaluar(d, reales, festivos)
+            if fechas_fijas and fechas_especiales.motivo_fecha(d) is not None
+            else None
+        )
+        aplicable = res is not None and res["estado"] == fechas_especiales.ESTADO_APLICABLE
+        motivo = _motivo(d, festivos, desc, aplicable)
         if motivo is None:
             if f in elecciones:
                 por_dia[f] = _entrada_elecciones(prev.get(f), alpha, elecciones[f])
@@ -287,6 +463,18 @@ def step(
         if f in prev and validar_curva(prev[f]) is None:
             curva_prev = np.asarray(prev[f], dtype=float)
         e_previa = energia_curva(prev.get(f))
+
+        if res is not None:
+            evaluadas[f] = res
+            if aplicable and e_previa is not None and e_previa > 0:
+                curves[f] = (res["forma"] * res["energia"]).tolist()
+                ajustados.append(f)
+                automaticos.append(f)
+                por_dia[f] = _entrada_fecha_fija(res, prev.get(f))
+                if f in elecciones:
+                    por_dia[f].update(elecciones_ia=True, evento_ia=elecciones[f])
+                    dias_elecciones.append(f)
+                continue
 
         sel: Optional[Dict[str, Any]] = None
         fechas_forma: List[str] = []
@@ -338,12 +526,14 @@ def step(
             "pesos": pesos,
             "aplicado": aplicado_dia,
         }
+        if f in evaluadas:
+            por_dia[f].update(_info_fecha_fija(evaluadas[f]))
         if f in elecciones:
             por_dia[f].update(elecciones_ia=True, evento_ia=elecciones[f])
             dias_elecciones.append(f)
 
-    alerts: List[Alert] = []
-    if aplicar and ajustados:
+    alerts: List[Alert] = _alertas_fecha_fija(evaluadas, automaticos)
+    if aplicar and len(ajustados) > len(automaticos):
         alerts.append(
             Alert(
                 nivel="warning",
@@ -374,7 +564,8 @@ def step(
                 detalle=alertas_ignoradas,
             )
         )
-    if detectados and not aplicar:
+    sugeridos = {f: m for f, m in detectados.items() if f not in automaticos and f not in preservados}
+    if sugeridos and not aplicar:
         alerts.append(
             Alert(
                 nivel="info",
@@ -383,8 +574,8 @@ def step(
                     "Hay días especiales en la semana objetivo; se sugiere revisarlos "
                     "(el paso no está aplicado)"
                 ),
-                fechas=sorted(detectados),
-                detalle={"motivos": detectados, "alpha": alpha, "ancla": ancla},
+                fechas=sorted(sugeridos),
+                detalle={"motivos": sugeridos, "alpha": alpha, "ancla": ancla},
             )
         )
     if sin_evidencia:
@@ -431,6 +622,8 @@ def step(
         "aplicar": aplicar,
         "alpha": alpha,
         "ancla": ancla,
+        "fechas_fijas": fechas_fijas,
+        "dias_automaticos": sorted(automaticos),
         "motivos": sorted(set(detectados.values())),
         "dias_especiales": sorted(detectados),
         "dias_ajustados": sorted(ajustados),

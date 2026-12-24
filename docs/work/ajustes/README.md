@@ -16,7 +16,8 @@ Punto de entrada para retomar este trabajo en otro PC o con otro agente. Leer en
 
 ## Qué hace
 `base` (modelo o `base_curvas`) → `referencia` → `nivel` (α=0.25) → `forma` (`promedio_n` n=4) →
-`especiales` (Semana Santa, 24/31-dic, post-festivo; `aplicar=false` por defecto) → `control`
+`especiales` (Semana Santa y post-festivo con `aplicar=false` por defecto; 24/12, 31/12 y 2/1 se aplican
+solos al 100 %, `fechas_fijas=true`, con 2 años o más de historia y factor entre 0.70 y 1.00) → `control`
 (alertas/bloqueos) → aprobación versionada (una aprobada vigente por UCP y semana).
 
 ## Arranque en un PC nuevo

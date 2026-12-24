@@ -218,6 +218,11 @@ class RunContext:
     historico: pd.DataFrame  # columnas: fecha (datetime64), P1..P24, TOTAL; solo fechas <= fecha_corte
     festivos: List[str]  # "YYYY-MM-DD"
     semana_ref_inicio: Optional[date] = None  # la fija el paso 1
+    # Claves usadas por los pasos, además de las del router:
+    #   "anios_excluidos": la fija el paso referencia.
+    #   "fechas_fijas" (bool, default True): la fija el pipeline; False si `especiales` no va a
+    #     fijar solas el 24/12, 31/12 y 2/1 (omitido o `fechas_fijas=false`).
+    #   "ventana_fin_anio" (opcional): sustituye la ventana de fin de año del mercado (None = sin ventana).
     extras: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, include_historico: bool = False) -> Dict[str, Any]:

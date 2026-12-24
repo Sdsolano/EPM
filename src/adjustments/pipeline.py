@@ -21,7 +21,10 @@ coherente (`orden_de`), si no se lanza ValueError. Las corridas viejas de 5
 pasos se migran con `migrar_records` (idempotente) antes de validarlas.
 
 Al cambiar un paso (`rerun_from`) se recalculan todos los posteriores con
-su estado y params guardados.
+su estado y params guardados. Excepción hacia atrás: si la semana objetivo
+tiene 24/12, 31/12 o 2/1 y cambia si `especiales` los fija solos (omitirlo o
+cambiar `fechas_fijas`), se recalcula desde `nivel`. El pipeline pasa ese dato a
+los pasos en `ctx.extras["fechas_fijas"]`.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ from src.adjustments.types import (
     parse_date,
     validar_curvas_editadas,
 )
+from src.prediction.fechas_especiales import motivo_fecha
 
 STEP_ORDER = ["base", "referencia", "nivel", "forma", "especiales", "control"]  # orden 0..5
 BaseProvider = Callable[[str, date, int], Curves]  # (ucp, end_date=fecha_corte, n_days) -> curvas raw
@@ -326,6 +330,8 @@ def _ejecutar(
         # editados reemplazan al cálculo (los demás días conservan el ajuste).
         calculado = _calcular(ctx, paso, p, prev, base_provider, previos)
         result = _aplicar_edicion(ctx, paso, calculado, editadas or {})
+        if paso == "especiales":
+            especiales.quitar_automaticos(result, result.diagnostics["fechas_editadas"])
     else:
         result = _calcular(ctx, paso, p, prev, base_provider, previos)
 
@@ -336,6 +342,11 @@ def _ejecutar(
         result.diagnostics["automatico"] = _diagnostico_automatico(ctx, paso)
 
     return StepRecord(orden=orden, paso=paso, estado=estado, params=p, result=result)
+
+
+def _usa_fechas_fijas(estado: Any, params: Optional[Dict[str, Any]]) -> bool:
+    """True si el paso especiales, con ese estado y params, fija solas las fechas especiales."""
+    return estado != StepState.OMITIDO and especiales.validar_params(params)["fechas_fijas"]
 
 
 def _diagnostico_automatico(ctx: RunContext, paso: str) -> Dict[str, Dict[str, str]]:
@@ -510,6 +521,11 @@ def run_pipeline(
         por_paso[paso] = ov
 
     _aplicar_referencia(ctx, None)
+    ov_esp = por_paso.get("especiales")
+    ctx.extras["fechas_fijas"] = _usa_fechas_fijas(
+        ov_esp.estado if ov_esp else StepState.APLICADO,
+        {**(params.get("especiales") or {}), **((ov_esp.params if ov_esp else None) or {})},
+    )
     records: List[StepRecord] = []
     prev: Curves = {}
     for paso in STEP_ORDER:
@@ -535,7 +551,8 @@ def rerun_from(
 ) -> List[StepRecord]:
     """
     Reemplaza el paso `orden` (int o nombre del paso) por `nuevo` y recalcula
-    los posteriores. `nuevo.paso` debe ser ese paso y `records` deben traer
+    los posteriores (desde `nivel` si cambia qué pasa con una fecha fija de la
+    semana; ver el docstring del módulo). `nuevo.paso` debe ser ese paso y `records` deben traer
     exactamente los pasos de STEP_ORDER (por nombre); si no, ValueError.
     """
     paso_nuevo = _nombre_paso(orden)
@@ -543,6 +560,12 @@ def rerun_from(
         raise ValueError(f"El paso {orden_de(paso_nuevo)} es {paso_nuevo!r}, llegó {nuevo.paso!r}")
     por_paso = _records_por_paso(records)
     i0 = orden_de(paso_nuevo)
+    anterior = por_paso["especiales"]
+    vigente = nuevo if paso_nuevo == "especiales" else anterior
+    ctx.extras["fechas_fijas"] = _usa_fechas_fijas(vigente.estado, vigente.params)
+    cambia = ctx.extras["fechas_fijas"] != _usa_fechas_fijas(anterior.estado, anterior.params)
+    if cambia and any(motivo_fecha(d) for d in data.dias_semana(ctx.semana_inicio)):
+        i0 = min(i0, orden_de("nivel"))  # nivel y forma eligen referencia según eso
 
     nuevos: List[StepRecord] = [por_paso[p] for p in STEP_ORDER[:i0]]
     _aplicar_referencia(ctx, None)

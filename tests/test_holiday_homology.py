@@ -185,7 +185,7 @@ class TestHolidayProfileSelection:
         assert set(meta["match_dates"]) == {"2025-12-25", "2024-12-25"}
         # Pesos 2/3 y 1/3 sobre 7200 y 7000
         assert abs(float(profile.sum()) - (7200 * 2 / 3 + 7000 / 3)) < 1.0
-        assert meta["holiday_name"] == "Christmas Day"
+        assert meta["holiday_name"] in ("Navidad", "Christmas Day")  # depende del idioma de `holidays`
 
     def test_empty_history_returns_zeros(self):
         df = _synthetic_history().iloc[0:0]

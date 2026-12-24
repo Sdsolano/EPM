@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from src.adjustments.types import Curves, parse_date, validar_curva
+from src.prediction import fechas_especiales
 from src.prediction.holiday_homology import colombia_holiday_map
 
 PERIODOS: List[str] = [f"P{i}" for i in range(1, 25)]
@@ -173,17 +174,21 @@ CLASE_NORMAL = "normal"
 CLASE_FESTIVO = "festivo"
 CLASE_POST_FESTIVO = "post_festivo"
 CLASE_PUENTE = "puente"
+CLASE_FECHA_ESPECIAL = "fecha_especial"
 
 
-def clase_dia(d, festivos: Iterable[str], *, puente: bool = False) -> str:
+def clase_dia(d, festivos: Iterable[str], *, puente: bool = False, especiales: bool = True) -> str:
     """
     Clase de día para elegir la referencia reciente (R1): `festivo` (en la lista),
+    `fecha_especial` (24/12, 31/12 y 2/1; `especiales=False` la ignora),
     `post_festivo` (lunes a viernes no festivo cuyo día calendario anterior es
     festivo), `puente` (solo con `puente=True`: sábado/domingo previo a un lunes
     festivo) o `normal`. No reemplaza a `tipo_dia`.
     """
     d = parse_date(d)
     festivos_set = festivos if isinstance(festivos, (set, frozenset)) else set(festivos)
+    if especiales and fechas_especiales.motivo_fecha(d) is not None:
+        return CLASE_FECHA_ESPECIAL  # aunque la API lo liste como festivo
     if d.isoformat() in festivos_set:
         return CLASE_FESTIVO
     if d.weekday() < 5 and (d - timedelta(days=1)).isoformat() in festivos_set:
@@ -221,3 +226,30 @@ def corte_semana(d: date) -> date:
 
 def iso(d: date) -> str:
     return d.isoformat()
+
+
+def ventana_ctx(ctx) -> Optional[fechas_especiales.Ventana]:
+    """
+    Ventana de fin de año vetada como referencia en la corrida: la del mercado,
+    salvo que `ctx.extras["ventana_fin_anio"]` la fije (None = sin ventana).
+    """
+    extras = ctx.extras or {}
+    if "ventana_fin_anio" in extras:
+        return extras["ventana_fin_anio"]
+    return fechas_especiales.ventana_referencias(ctx.ucp)
+
+
+def especiales_aplicables(ctx) -> frozenset:
+    """
+    Fechas de la semana objetivo que el paso especiales va a fijar solas. Solo a
+    ellas se les busca referencia como `fecha_especial`; las demás (sin historia,
+    `fechas_fijas=false` o paso omitido: `ctx.extras["fechas_fijas"]`, que fija
+    el pipeline) conservan su clase de siempre como objetivo.
+    """
+    if not (ctx.extras or {}).get("fechas_fijas", True):
+        return frozenset()
+    fechas = [d for d in dias_semana(ctx.semana_inicio) if fechas_especiales.motivo_fecha(d)]
+    if not fechas:
+        return frozenset()
+    reales, festivos = curvas_reales(ctx.historico), set(ctx.festivos)
+    return frozenset(iso(d) for d in fechas if fechas_especiales.calcular(d, reales, festivos) is not None)

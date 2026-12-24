@@ -34,6 +34,18 @@ except ImportError:
     sys.path.append(str(Path(__file__).parent.parent))
     from pipeline.feature_engineering import FeatureEngineer
 
+# Fechas especiales de fecha fija (24/12, 31/12, 2/1), compartidas con la Mesa de ajustes
+try:
+    from .fechas_especiales import evaluar as evaluar_fecha_especial, motivo_fecha
+except ImportError:
+    sys.path.append(str(Path(__file__).parent.parent))
+    from prediction.fechas_especiales import evaluar as evaluar_fecha_especial, motivo_fecha
+
+try:
+    from .holiday_homology import colombia_holiday_map
+except ImportError:
+    from prediction.holiday_homology import colombia_holiday_map
+
 # Importar sistema de desagregación horaria
 try:
     from .hourly import HourlyDisaggregationEngine
@@ -98,7 +110,8 @@ logger = logging.getLogger(__name__)
 # Modelo de nivel diario (/predict-daily): regla de negocio de días muy especiales, temporada
 # navideña y Semana Santa (mezcla ponderada con el valor de hace 1 año, escalado por crecimiento
 # interanual). Son perillas de NEGOCIO (no de modelo): se dejan a nivel de módulo para poder
-# evaluarlas con y sin la regla.
+# evaluarlas con y sin la regla. DAILY_HOLIDAY_BLEND=False apaga también el cálculo propio de
+# 24/12, 31/12 y 2/1 (`fechas_especiales`) en el nivel diario.
 DAILY_HOLIDAY_BLEND = True
 DAILY_BLEND_ORDINARY_FESTIVOS = False  # también mezclar festivos ordinarios (fuera de navidad/Semana Santa)
 DAILY_VERY_SPECIAL_DAYS = ('12-24', '12-25', '12-08', '01-01', '01-02')
@@ -319,6 +332,66 @@ class ForecastPipeline:
         
         # Si no hay cliente disponible, retornar False
         return False
+
+    def _curvas_reales(self) -> dict:
+        """{fecha ISO: [P1..P24]} del histórico real (nunca incluye predicciones)."""
+        cols = [f'P{i}' for i in range(1, 25)]
+        hist = self.df_historico
+        if not set(cols) <= set(hist.columns):
+            return {}
+        fechas = pd.to_datetime(hist['fecha']).dt.strftime('%Y-%m-%d')
+        return dict(zip(fechas, hist[cols].values.tolist()))
+
+    def _festivos_historia(self, desde: str, hasta: datetime) -> set:
+        """
+        Festivos de toda la historia usada por las fechas especiales: API (una vez por
+        instancia) y, si falla, el calendario oficial. No se usa la columna is_festivo del
+        histórico: si viene de 'TIPO DIA' marca los fines de semana como festivos.
+        """
+        clave = (desde, hasta.year)
+        if getattr(self, '_festivos_hist', (None, None))[0] != clave:
+            try:
+                fechas = self.festivos_client.get_festivos(desde, f'{hasta.year}-12-31', self.ucp)
+                if not fechas:
+                    raise ValueError("la API no devolvió festivos")
+            except Exception as e:
+                logger.warning(f"   ⚠ Festivos históricos por API no disponibles ({e}); se usa el calendario oficial")
+                fechas = [f for anio in range(int(desde[:4]), hasta.year + 1)
+                          for f in colombia_holiday_map(anio)]
+            self._festivos_hist = (clave, {str(f)[:10] for f in fechas})
+        return self._festivos_hist[1]
+
+    def _calcular_especial(self, fecha: datetime, curvas: dict):
+        """
+        Energía y forma de 24/12, 31/12 y 2/1 con historia anterior a la fecha.
+        None si no es una de esas fechas, faltan semanas recientes o hay menos de 2 años
+        anteriores (se sigue como siempre).
+        """
+        if motivo_fecha(fecha) is None or not curvas:
+            return None
+        festivos = self._festivos_historia(min(curvas), fecha)
+        especial = evaluar_fecha_especial(fecha, curvas, festivos)
+        dia = fecha.strftime('%Y-%m-%d')
+        if especial['estado'] != 'aplicable':
+            motivo = ('faltan semanas recientes' if especial['estado'] == 'sin_semanas_recientes'
+                      else 'faltan años anteriores')
+            logger.warning(f"   ⚠ {dia}: fecha especial sin aplicar, {motivo} "
+                           f"(último dato {especial['ultimo_dato']}, factor estimado {especial['factor_estimado']})")
+            return None
+        if especial['base_atrasada']:
+            logger.warning(f"   ⚠ {dia}: histórico atrasado (último dato {especial['ultimo_dato']}), "
+                           f"la base es más antigua de lo esperado")
+        if especial['recortado']:
+            logger.warning(f"   ⚠ {dia}: factor {especial['factor_estimado']:.3f} recortado a "
+                           f"{especial['factor']:.3f}")
+        logger.info(f"   🔧 {fecha.strftime('%Y-%m-%d')}: fecha especial {especial['motivo']} = "
+                    f"base {especial['energia_base']:,.0f} x factor {especial['factor']:.3f} "
+                    f"(años {especial['anios']})")
+        return especial
+
+    @staticmethod
+    def _horas_de_forma(forma, total_daily: float, prefijo: str = 'P') -> dict:
+        return {f'{prefijo}{i}': float(total_daily * forma[i - 1]) for i in range(1, 25)}
 
     def _get_placeholder_hourly(self, total_daily: float) -> dict:
         """
@@ -1175,6 +1248,8 @@ class ForecastPipeline:
         # Lista para guardar predicciones
         predictions = []
 
+        curvas_reales = self._curvas_reales()  # para las fechas especiales de fecha fija
+
         # Loop día por día
         for day_idx in range(n_days):
             fecha = primer_dia_prediccion + timedelta(days=day_idx)
@@ -1258,8 +1333,14 @@ class ForecastPipeline:
                     weight_historical = 0.60
                 # Días hábiles en temporada navideña: NO aplicar ajuste (mantener predicción del modelo)
             
+            # 24/12, 31/12 y 2/1: base reciente del mismo día de semana x factor de la fecha.
+            # Reemplaza la mezcla con el año anterior (que puede caer en otro día de semana).
+            especial = self._calcular_especial(fecha, curvas_reales)
+
             # Aplicar ajuste si corresponde y tenemos datos históricos
-            if aplicar_ajuste and lag_1y > 0:
+            if especial is not None:
+                demanda_pred = especial['energia']
+            elif aplicar_ajuste and lag_1y > 0:
                 # Aplicar promedio ponderado
                 demanda_pred = (weight_historical * lag_1y) + ((1 - weight_historical) * demanda_pred_original)
 
@@ -1306,7 +1387,9 @@ class ForecastPipeline:
             # 1. Fecha >= 24 marzo 2026
             # 2. NO es Semana Santa (ya ajustada)
             # 3. NO es día muy especial (ya ajustado)
-            if (fecha >= REGIME_CHANGE_DATE and
+            # 4. NO se calculó como fecha especial (su base reciente ya trae el régimen)
+            if (especial is None and
+                fecha >= REGIME_CHANGE_DATE and
                 not es_semana_santa and
                 month_day not in very_special_holidays):
 
@@ -1331,7 +1414,11 @@ class ForecastPipeline:
             cluster_id = None
             metodo_desagregacion = 'placeholder'
 
-            if self.hourly_engine is not None:
+            if especial is not None:
+                hourly_breakdown = self._horas_de_forma(especial['forma'], demanda_pred)
+                senda_breakdown = self._horas_de_forma(especial['forma'], 1.0, prefijo='senda_P')
+                metodo_desagregacion = 'special'
+            elif self.hourly_engine is not None:
                 try:
                     hourly_result = self.hourly_engine.predict_hourly(fecha, demanda_pred, validate=True, return_senda=True)
                     hourly_breakdown = {f'P{i}': hourly_result['hourly'][i-1] for i in range(1, 25)}
@@ -1422,6 +1509,7 @@ class ForecastPipeline:
         weather = load_daily_weather(self.raw_climate_path)
         preds = predict_daily_level(self.model, demanda, fechas, festivos, weather)
 
+        curvas_reales = self._curvas_reales()
         crecimiento = None  # se calcula solo si hay algún día a mezclar
         mezclados = []      # trazabilidad: fechas mezcladas con su peso y factor de crecimiento
         predictions = []
@@ -1430,7 +1518,11 @@ class ForecastPipeline:
             es_festivo = fecha in festivos
             es_finde = fecha.dayofweek >= 5
 
-            if DAILY_HOLIDAY_BLEND:
+            # 24/12, 31/12 y 2/1 con historia suficiente: no pasan por la mezcla con el año anterior
+            especial = self._calcular_especial(fecha, curvas_reales) if DAILY_HOLIDAY_BLEND else None
+            if especial is not None:
+                demanda_pred = float(especial['energia'])
+            elif DAILY_HOLIDAY_BLEND:
                 month_day = f"{fecha.month:02d}-{fecha.day:02d}"
                 muy_especial = month_day in DAILY_VERY_SPECIAL_DAYS
                 navidad = (fecha.month == 12 and fecha.day >= 23) or (fecha.month == 1 and fecha.day <= 6)
@@ -1467,9 +1559,10 @@ class ForecastPipeline:
                 'is_weekend': int(es_finde),
                 'dayofweek': int(fecha.dayofweek),
                 'temp_mean': temp,
-                'metodo_desagregacion': 'placeholder',
+                'metodo_desagregacion': 'placeholder' if especial is None else 'special',
                 'cluster_id': None,
-                **self._get_placeholder_hourly(demanda_pred),
+                **(self._get_placeholder_hourly(demanda_pred) if especial is None
+                   else self._horas_de_forma(especial['forma'], demanda_pred)),
             })
 
         if mezclados:

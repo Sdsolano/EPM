@@ -18,6 +18,10 @@ record, así los records y salidas por defecto quedan idénticos a la Fase 1):
   validado). Los años excluidos de la corrida (`ctx.extras["anios_excluidos"]`)
   se suman siempre a los del filtro.
 - `ancla` (solo nivel): "actual" (default) | "analogos".
+
+Fechas de fin de año: para un objetivo no festivo, los candidatos y las anclas
+automáticos respetan `fechas_especiales.sirve_de_referencia` (igual que el resto
+de pasos). Las fechas que elige el analista en `analogos` no se filtran.
 """
 
 from __future__ import annotations
@@ -35,9 +39,11 @@ from src.adjustments.data import (
     energia_diaria,
     iso,
     lunes_de,
+    ventana_ctx,
 )
 from src.adjustments.steps import _params
 from src.adjustments.types import Alert, RunContext, parse_date
+from src.prediction.fechas_especiales import sirve_de_referencia
 
 ANCLAS = ("actual", "analogos")
 MAX_FECHAS_POR_DIA = 60
@@ -169,6 +175,20 @@ def filtros_efectivos(filtros: Optional[Dict[str, Any]], excluidos: Iterable[int
     return f
 
 
+def _sirve(ctx: RunContext, x: Any, d: date) -> bool:
+    """`sirve_de_referencia` de `x` para el objetivo `d` (un objetivo festivo no veta nada)."""
+    return iso(d) in set(ctx.festivos) or sirve_de_referencia(x, d, ventana_ctx(ctx))
+
+
+def _seleccion_automatica(
+    ctx: RunContext, d: date, filtros: Dict[str, Any]
+) -> List[Tuple[str, float, np.ndarray]]:
+    """`buscador.seleccionar` sin los candidatos vetados; el límite se cuenta después del veto."""
+    limite = buscador.validar_filtros(filtros)["limite"]
+    items = buscador.seleccionar(ctx.historico, ctx.festivos, d, ctx.fecha_corte, {**filtros, "limite": 366})
+    return [t for t in items if _sirve(ctx, t[0], d)][:limite]
+
+
 def seleccion_dia(
     ctx: RunContext, d: date, mapa: Optional[Dict[str, List[str]]], filtros: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -182,7 +202,7 @@ def seleccion_dia(
         items = [(x, s, c) for x, s, c in puntuados if c is not None]
         omitidas = [x for x, _, c in puntuados if c is None]
         return {"seleccion": "analista", "items": items, "omitidas": omitidas}
-    items = buscador.seleccionar(ctx.historico, ctx.festivos, d, ctx.fecha_corte, filtros)
+    items = _seleccion_automatica(ctx, d, filtros)
     return {"seleccion": "automatica", "items": items, "omitidas": []}
 
 
@@ -255,7 +275,8 @@ def evidencia_analogos(
     primera = ancla_mismo_dow(d, ctx.fecha_corte)
     ancla = next(
         (primera - timedelta(days=7 * k) for k in range(max_semanas_extra + 1)
-         if _ancla_ok(primera - timedelta(days=7 * k), energia, festivos, set())),
+         if _ancla_ok(primera - timedelta(days=7 * k), energia, festivos, set())
+         and _sirve(ctx, primera - timedelta(days=7 * k), d)),
         None,
     )
     if ancla is None:
@@ -271,7 +292,8 @@ def evidencia_analogos(
         c_a = next(
             (c - timedelta(days=lag + 7 * k) for k in range(max_semanas_extra + 1)
              if _ancla_ok(c - timedelta(days=lag + 7 * k), energia, festivos, excluidos)
-             and _relacion(c - timedelta(days=lag + 7 * k), festivos) == rel_ancla),
+             and _relacion(c - timedelta(days=lag + 7 * k), festivos) == rel_ancla
+             and _sirve(ctx, c - timedelta(days=lag + 7 * k), d)),
             None,
         )
         if c_a is None:
@@ -343,7 +365,7 @@ def semanas_sugeridas(ctx: RunContext, excluidos: Set[int]) -> List[Dict[str, An
     por_semana: Dict[date, Dict[str, Tuple[float, str]]] = {}
     for d in dias_semana(ctx.semana_inicio):
         try:
-            items = buscador.seleccionar(ctx.historico, ctx.festivos, d, ctx.fecha_corte, filtros)
+            items = _seleccion_automatica(ctx, d, filtros)
         except ValueError:
             return []  # histórico vacío o sin días válidos: no hay sugerencias
         for fecha, score, _ in items:

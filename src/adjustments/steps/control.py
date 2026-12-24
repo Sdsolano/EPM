@@ -63,11 +63,12 @@ from typing import Any, Dict, List, Mapping, Optional
 import numpy as np
 
 from src.adjustments import acumulado, analogos, crecimiento
-from src.adjustments.data import curvas_reales, dias_semana, energia_curva, iso
+from src.adjustments.data import curvas_reales, dias_semana, energia_curva, iso, ventana_ctx
 from src.adjustments.referencia_reciente import fecha_r2
 from src.adjustments.steps import _params
 from src.adjustments.steps import nivel as paso_nivel
 from src.adjustments.types import MOTIVOS_CURVA, Alert, Curves, RunContext, StepResult, parse_date, validar_curva
+from src.prediction.fechas_especiales import en_ventana
 
 DEFAULTS_BASE: Dict[str, Any] = {"banda_pp": 1.0, "top_dias": 3, "banda_referencia_pp": 2.0}
 # Alertas Jamer (None = apagadas). `validar_params` solo las devuelve si el llamador las pasó
@@ -538,9 +539,11 @@ def _crecimiento(
     crec_sem = (tot_fin / tot_ref - 1) * 100
     d["semana_pct"] = crec_sem
 
+    ventana = ventana_ctx(ctx)
     cr = crecimiento.crecimiento_interanual(
         curvas, ctx.fecha_corte, ctx.festivos,
         ventana_dias=p["crecimiento_ventana_dias"], min_pares=p["crecimiento_min_pares"],
+        ventana_fin_anio=None if all(en_ventana(f, ventana) for f in fechas) else ventana,
     )
     d.update(ventana=list(cr.ventana), n_pares=cr.n_pares, fallback=cr.fallback)
     if cr.Y is None:

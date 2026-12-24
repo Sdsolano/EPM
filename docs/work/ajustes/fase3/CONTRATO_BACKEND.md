@@ -156,7 +156,7 @@ ganan clave a clave). El resultado expandido queda en `meta.params_iniciales` y 
 `nivel.diagnostics` (con `modo="reciente"`):
 - `modo`, `alpha` (= 1 − peso_modelo), `peso_modelo`, `semana_ref_inicio`, `desfase_dias`, `anios_excluidos`.
 - `dias[YYYY-MM-DD]`: `modo`, `E_base` (Σ curva del modelo), `E_obj` (= `E_objetivo`, ΣR1·(1+g)), `E` (= `E_final`, energía del día
-  resultante), `clase` (`normal|festivo|post_festivo|puente`), `saltados:[{fecha,motivo}]`, `peso_modelo`, `r1:{fecha,energia}|null`,
+  resultante), `clase` (`normal|festivo|post_festivo|puente|fecha_especial`; `fecha_especial` solo si `especiales` va a fijar ese día), `saltados:[{fecha,motivo}]` (motivo: `festivo|post_festivo|puente|sin datos|homologo|fecha_especial|fin_de_anio`), `peso_modelo`, `r1:{fecha,energia}|null`,
   `r1_extra:[{fecha,energia}]` (2.º histórico), `lag_dias`, `g_raw`, `g_usado`, `acotado`, `g_fuente`, `regla`
   (`reciente|sin_evidencia`), y por compatibilidad `ratio`, `alpha`, `ancla` (fecha R1), `ancla_ref` (R3), `dia_ref` (R2).
 - `crecimiento`: `{Y, ventana:[desde,hasta], n_pares, fallback, fuente_g}`.
@@ -178,6 +178,29 @@ ganan clave a clave). El resultado expandido queda en `meta.params_iniciales` y 
 `ACUMULADO_ANUAL_FUERA_RANGO` (control, con `cupo_dias_anuales`), `G_ACOTADO`, `G_SIN_EVIDENCIA`, `R1_SIN_MISMA_CLASE` (nivel; forma solo si nivel no la reportó para ese día),
 `FORMA_SIN_ENERGIA_BASE`, `FORMA_SIN_GANCHO` (forma). En nivel `modo=reciente` también `SIN_EVIDENCIA_NIVEL` y `CURVA_BASE_NULA` (warning).
 Las alertas por día se unen por código: `fechas` = días afectados y `detalle.por_fecha[fecha]` trae el detalle y el `mensaje` de cada día (si los mensajes difieren, el `mensaje` unido es genérico).
+
+## Fechas especiales de fecha fija (24/12, 31/12, 2/1) en el paso `especiales`
+- Param `fechas_fijas` (bool, default true). Con true se aplican solas al 100 % (ignoran `aplicar`, `alpha`, `ancla`)
+  si hay base reciente y al menos 2 años anteriores comparables; factor acotado a [0.70, 1.00].
+- `diagnostics.fechas_fijas`, `diagnostics.dias_automaticos` (no incluye días editados a mano).
+- `dias[f]` aplicado: `motivo` (`24_dic|31_dic|02_ene`), `regla="fecha_especial"`, `automatico=true`, `factor`,
+  `factor_estimado`, `factor_recortado`, `muestras`, `factor_min`, `factor_max`, `energia_base_fecha`, `fechas_base`,
+  `anios_fuente`, `formas_fuente`, `ultimo_dato`.
+  Editado a mano: `automatico=false`, `editado=true`.
+- `dias[f]` no aplicable (sugerencia): `automatico=false`, `factor_estimado` (null sin años), `muestras`, `factor_min`,
+  `factor_max` (null sin años), `energia_base_fecha` (null sin base), `anios_fuente`, `ultimo_dato`.
+- Un 2/1 posterior a festivo que no se fija solo (`fechas_fijas=false`, sin historia o sin base) lleva
+  `motivo="post_festivo"`.
+- Alertas (detalle.por_fecha: `motivo, factor, factor_estimado, muestras, factor_min, factor_max,
+  energia_base_fecha, anios_fuente, ultimo_dato`):
+  `FECHA_ESPECIAL_APLICADA` (warning), `FECHA_ESPECIAL_SIN_HISTORIA` (info, faltan años anteriores),
+  `FECHA_ESPECIAL_SIN_SEMANAS` (warning, faltan semanas recientes; el mensaje trae el factor estimado si hay años), `FECHA_ESPECIAL_BASE_ATRASADA` (warning, se aplicó
+  con histórico atrasado).
+- En fin de semana el mensaje de `FECHA_ESPECIAL_APLICADA` dice cuántas muestras tiene el factor y su rango.
+- Omitir `especiales` o cambiar `fechas_fijas` por PATCH recalcula desde `nivel` si la semana objetivo tiene 24/12,
+  31/12 o 2/1 (la referencia de esos días depende de ello).
+- Fin de año como referencia: los análogos y anclas automáticos y la forma `fuente="referencia"` no usan para un día
+  corriente las fechas especiales ni (según mercado) la ventana 22/12-6/1. El mapa `analogos` del analista se respeta.
 
 ### GET `acumulado-anual?ucp=&anio=&banda_pct=&cupo=&hasta=`
 Solo lectura; EPM `GET /adjustments/acumulado-anual`. Store con esquema sin migrar o base inaccesible: 503 (no 500). `ucp` y `anio` obligatorios; `banda_pct` (≥0) y `cupo` (0..366) opcionales y

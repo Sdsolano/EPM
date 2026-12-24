@@ -141,7 +141,7 @@ def _r(x: Optional[float], n: int = DECIMALES) -> Optional[float]:
 
 
 def _tipo(fecha: date, festivos: set) -> str:
-    clase = data.clase_dia(fecha, festivos)
+    clase = data.clase_dia(fecha, festivos, especiales=False)  # el historial agrupa como siempre
     if clase == data.CLASE_FESTIVO:
         return "festivo"
     if clase == data.CLASE_POST_FESTIVO:

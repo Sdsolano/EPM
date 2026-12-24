@@ -3,7 +3,8 @@ Crecimiento interanual reciente `Y` y `g` dinámico de la réplica de Jamer.
 
 `Y` = ΣE(x) / ΣE(x−364) − 1 sobre los últimos `ventana_dias` días terminados en
 el corte, usando solo pares con 24 periodos válidos y clase `normal` en ambos
-lados (sin festivos ni post-festivos). `g` = crecimiento que la tendencia anual
+lados (sin festivos, post-festivos ni 24/12, 31/12 y 2/1). Con ventana de fin
+de año, los pares con algún lado en ella tampoco cuentan. `g` = crecimiento que la tendencia anual
 implica entre R1 y el día objetivo: `(1+Y)^(lag/364) − 1`, multiplicado por
 `g_k` y acotado a [g_min, g_max]. Funciones puras (sin disco ni red).
 """
@@ -17,6 +18,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from src.adjustments.data import CLASE_NORMAL, LAG_ANIO, clase_dia, energia_curva
 from src.adjustments.steps import _params
 from src.adjustments.types import Alert, parse_date
+from src.prediction.fechas_especiales import Ventana, en_ventana
 
 ALERTA_G_ACOTADO = "G_ACOTADO"
 ALERTA_G_SIN_EVIDENCIA = "G_SIN_EVIDENCIA"
@@ -64,18 +66,30 @@ def crecimiento_interanual(
     festivos: Iterable[str],
     ventana_dias: int = 28,
     min_pares: int = 14,
+    ventana_fin_anio: Optional[Ventana] = None,
 ) -> Crecimiento:
-    """`Y` reciente; con menos de `min_pares` pares válidos: `Y=None`, `fallback=True`."""
+    """
+    `Y` reciente; con menos de `min_pares` pares válidos: `Y=None`, `fallback=True`.
+    Con `ventana_fin_anio`, los pares con algún lado en la ventana se descartan y
+    la ventana de cálculo se alarga hacia atrás hasta reunir `ventana_dias` días.
+    """
     if ventana_dias < 1:
         raise ValueError("ventana_dias debe ser >= 1")
     corte = parse_date(corte)
     festivos_set = festivos if isinstance(festivos, (set, frozenset)) else set(festivos)
-    desde = corte - timedelta(days=ventana_dias - 1)
+    dias: List[date] = []
+    x = corte
+    while len(dias) < ventana_dias:
+        if not (en_ventana(x, ventana_fin_anio) or en_ventana(x - timedelta(days=LAG_ANIO), ventana_fin_anio)):
+            dias.append(x)
+        x -= timedelta(days=1)
+        if (corte - x).days > ventana_dias + LAG_ANIO:  # ventana que cubre casi todo el año
+            break
+    desde = dias[-1] if dias else corte
 
     num = den = 0.0
     n_pares = 0
-    for i in range(ventana_dias):
-        x = desde + timedelta(days=i)
+    for x in reversed(dias):
         ref = x - timedelta(days=LAG_ANIO)
         if (
             clase_dia(x, festivos_set) != CLASE_NORMAL

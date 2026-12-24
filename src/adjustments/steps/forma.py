@@ -13,7 +13,8 @@ Fuente de forma por día:
     y no festivo (más estricto que "mismo tipo": un lunes tiene una
     madrugada distinta a un miércoles).
   * "referencia": día equivalente de la semana de referencia (d − desfase);
-    si no tiene datos o es festivo → cae a "reciente" con alerta info.
+    si no tiene datos, es festivo o no sirve de referencia (fin de año) → cae a
+    "reciente" con alerta info.
   * "promedio_n" (default, calibrado en el backtest 2026-11-12): promedio de
     las formas de los últimos n días reales del mismo día de semana, no
     festivos (n default 4).
@@ -33,6 +34,9 @@ Días análogos (Fase 2b, R3; lógica compartida en `steps/_analogos.py`):
   * sin análogos observados → `promedio_n` con alerta `FORMA_FUENTE_ALTERNA`
     (motivo `sin_analogos`).
   Diagnóstico por día: `fechas_fuente`, `pesos`, `seleccion`.
+
+Fechas de fin de año: los días 24/12, 31/12 y 2/1 (y, según el mercado, la
+ventana 22/12-6/1) no dan forma a un día corriente de fuera (`sirve_de_referencia`).
 
 Réplica de Jamer (E3, opt-in; con los defaults todo queda como antes):
 - `fuente="reciente_clase"`: forma del promedio de los `n` días reales más
@@ -62,10 +66,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from src.adjustments.data import PERIODOS, ancla_mismo_dow, curvas_reales, dias_semana, iso
+from src.adjustments.data import PERIODOS, ancla_mismo_dow, curvas_reales, dias_semana, iso, especiales_aplicables, ventana_ctx
 from src.adjustments.referencia_reciente import fecha_r2, fecha_r3, seleccionar_recientes, unir_alertas
 from src.adjustments.steps import _analogos, _params
 from src.adjustments.types import N_PERIODOS, Alert, Curves, RunContext, StepResult, validar_curva
+from src.prediction.fechas_especiales import sirve_de_referencia
 from src.prediction.holiday_homology import average_holiday_hourly_profile
 
 FUENTES = ("reciente", "referencia", "promedio_n", "analogos", "reciente_clase")
@@ -146,13 +151,17 @@ def _dias_mismo_dow(
     d: date, ctx: RunContext, curvas: Dict[str, np.ndarray], festivos: set, n: int
 ) -> Dict[str, np.ndarray]:
     """
-    Hasta n días reales <= corte, mismo día de semana que d, no festivos
-    (recientes primero) → {fecha: forma normalizada}.
+    Hasta n días reales <= corte, mismo día de semana que d, no festivos ni
+    vetados como referencia de fin de año (recientes primero) → {fecha: forma normalizada}.
     """
+    ventana = ventana_ctx(ctx)
     primera = ancla_mismo_dow(d, ctx.fecha_corte)
     encontrados: Dict[str, np.ndarray] = {}
     for k in range(MAX_SEMANAS_BUSQUEDA + n):
-        f = iso(primera - timedelta(days=7 * k))
+        c = primera - timedelta(days=7 * k)
+        if not sirve_de_referencia(c, d, ventana):
+            continue
+        f = iso(c)
         forma = _normalizar(curvas[f]) if f in curvas and f not in festivos else None
         if forma is not None:
             encontrados[f] = forma
@@ -189,7 +198,8 @@ def _forma_fuente(
         if ctx.semana_ref_inicio is not None:
             dia_ref = d - (ctx.semana_inicio - ctx.semana_ref_inicio)
             f = iso(dia_ref)
-            forma_ref = _normalizar(curvas[f]) if f in curvas and f not in festivos else None
+            vale = f in curvas and f not in festivos and sirve_de_referencia(dia_ref, d, ventana_ctx(ctx))
+            forma_ref = _normalizar(curvas[f]) if vale else None
             if forma_ref is not None:
                 return forma_ref, "referencia", [f], None
         motivo = "referencia_no_disponible"
@@ -210,12 +220,15 @@ def _forma_reciente_clase(
     ctx: RunContext,
     curvas: Dict[str, np.ndarray],
     festivos: set,
+    aplicables: frozenset,
 ) -> Tuple[Optional[np.ndarray], str, List[str], Optional[str], Dict[str, Any], List[Alert]]:
     """
     fuente="reciente_clase": (forma, fuente usada, fechas, motivo de fallback,
     diagnóstico extra, alertas de la selección).
     """
-    rec = seleccionar_recientes(d, curvas, ctx.fecha_corte, festivos, n, saltar_puente=saltar_puente)
+    rec = seleccionar_recientes(d, curvas, ctx.fecha_corte, festivos, n, saltar_puente=saltar_puente,
+                                ventana=ventana_ctx(ctx),
+                                objetivo_especial=iso(d) in aplicables)
     formas = {}
     for fecha in rec.fechas:
         forma = _normalizar(curvas[fecha.isoformat()])
@@ -284,12 +297,15 @@ def _g_tramos(
     ctx: RunContext,
     curvas: Dict[str, np.ndarray],
     festivos: set,
+    aplicables: frozenset,
 ) -> Tuple[np.ndarray, List[Dict[str, Any]], Optional[str]]:
     """(g, tramos retenidos, motivo si no se pudo evaluar). R1 = reciente de su clase, R2 = `fecha_r2` (d − desfase de la semana de referencia; sin ella d−364), R3 = R1−364."""
     sin = np.ones(N_PERIODOS)
     if iso(d) in festivos:
         return sin, [], "festivo"
-    rec = seleccionar_recientes(d, curvas, ctx.fecha_corte, festivos, 1, saltar_puente=saltar_puente)
+    rec = seleccionar_recientes(d, curvas, ctx.fecha_corte, festivos, 1, saltar_puente=saltar_puente,
+                                ventana=ventana_ctx(ctx),
+                                objetivo_especial=iso(d) in aplicables)
     if not rec.fechas:
         return sin, [], "sin_r1"
     r1_fecha = rec.fechas[0]
@@ -386,6 +402,8 @@ def step(
     curves: Curves = {f: list(v) for f, v in prev.items()}
     curvas = curvas_reales(ctx.historico)
     festivos = set(ctx.festivos)
+    usa_recientes = fuente == "reciente_clase" or tramos_modo != "off"
+    aplicables = especiales_aplicables(ctx) if usa_recientes else frozenset()
     por_dia: Dict[str, Any] = {}
     fallbacks: List[str] = []
     sin_forma: List[str] = []
@@ -404,7 +422,7 @@ def step(
             )
         elif fuente == "reciente_clase":
             forma_src, usada, fechas, motivo, extra_dia, alertas = _forma_reciente_clase(
-                d, n, saltar_puente, ctx, curvas, festivos
+                d, n, saltar_puente, ctx, curvas, festivos, aplicables
             )
             alertas_sel.extend(alertas)
         else:
@@ -427,7 +445,7 @@ def step(
                 motivo_tramos = None
                 if tramos_modo != "off":
                     g, tramos_ret, motivo_tramos = _g_tramos(
-                        d, forma * e_base, p, saltar_puente, ctx, curvas, festivos
+                        d, forma * e_base, p, saltar_puente, ctx, curvas, festivos, aplicables
                     )
                 nueva, delta = _curva_plana(forma, energia, e_base, g)
                 if float(np.sum(g)) <= 0:

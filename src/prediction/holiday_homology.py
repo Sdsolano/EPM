@@ -35,7 +35,13 @@ def _as_date(value: DateLike) -> date:
 
 
 def _normalize_holiday_name(name: str) -> str:
-    return name.replace(" (observed)", "").strip()
+    """Quita " (observado)"/" (observed)" de cada parte de un nombre (combinados con ";")."""
+    partes = (p.replace(" (observed)", "").replace(" (observado)", "").strip() for p in name.split(";"))
+    return "; ".join(p for p in partes if p)
+
+
+def _nombres(name: str) -> Set[str]:
+    return set(name.split("; "))
 
 
 @lru_cache(maxsize=32)
@@ -88,9 +94,13 @@ def find_homologous_holiday_date(
     year_map = colombia_holiday_map(year)
 
     # 1) Match por identidad de fiesta (robusto a API incompleta del UCP)
+    # Primero el mismo nombre completo; luego cualquiera de las fiestas combinadas.
     if target_name:
         for fecha_iso, name in year_map.items():
             if name == target_name:
+                return fecha_iso
+        for fecha_iso, name in sorted(year_map.items()):
+            if _nombres(name) & _nombres(target_name):
                 return fecha_iso
 
     # 2) Fallback: proximidad restringida al mismo mes sobre festivos del UCP

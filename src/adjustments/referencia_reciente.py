@@ -6,6 +6,11 @@ de semana y la MISMA clase de día que `d` (festivo / post_festivo / normal; con
 `saltar_puente`, también `puente`). Un objetivo normal salta festivos y
 post-festivos; un objetivo festivo o post-festivo usa el último de su clase.
 
+24/12, 31/12 y 2/1 (`fecha_especial`) nunca sirven de referencia a un día que no
+lo es. Como objetivo son `fecha_especial` (usan días normales) solo si el paso
+especiales los va a fijar; si no, su selección es la de siempre. En los mercados
+con ventana de fin de año, sus días tampoco sirven a días corrientes de fuera.
+
 Funciones puras: no leen disco ni red. `curvas_reales` = {fecha_iso: array(24)}
 (ver `data.curvas_reales`).
 """
@@ -17,6 +22,7 @@ from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from src.adjustments.data import (
+    CLASE_FECHA_ESPECIAL,
     CLASE_FESTIVO,
     CLASE_NORMAL,
     LAG_ANIO,
@@ -25,6 +31,7 @@ from src.adjustments.data import (
     energia_curva,
 )
 from src.adjustments.types import Alert, parse_date
+from src.prediction.fechas_especiales import Ventana, motivo_fecha, sirve_de_referencia
 from src.prediction.holiday_homology import find_homologous_holiday_date
 
 ALERTA_SIN_MISMA_CLASE = "R1_SIN_MISMA_CLASE"
@@ -136,6 +143,8 @@ def seleccionar_recientes(
     *,
     saltar_puente: bool = False,
     max_semanas: int = MAX_SEMANAS_DEFAULT,
+    ventana: Optional[Ventana] = None,
+    objetivo_especial: bool = True,
 ) -> RecientesDia:
     """
     Los `n` días reales más recientes (de más reciente a más antiguo) con mismo
@@ -145,6 +154,12 @@ def seleccionar_recientes(
     "sin datos"). Si no hay ninguno de la misma clase: festivo -> homólogo del
     año anterior con datos; si tampoco, el último `normal` con alerta
     `R1_SIN_MISMA_CLASE`. Si ni así hay datos, `fechas` queda vacío.
+
+    Una `fecha_especial` (24/12, 31/12, 2/1) usa los últimos días normales (su
+    energía la fija el paso especiales); con `objetivo_especial=False` (el paso
+    no la va a fijar) la selección de una fecha fija es la de siempre. `ventana` (fin de año, por mercado):
+    para un objetivo no festivo se saltan los candidatos que no sirven de
+    referencia (`fechas_especiales.sirve_de_referencia`, motivo "fin_de_anio").
     """
     if n < 1:
         raise ValueError("n debe ser >= 1")
@@ -152,19 +167,26 @@ def seleccionar_recientes(
     corte = parse_date(corte)
     festivos_set = festivos if isinstance(festivos, (set, frozenset)) else set(festivos)
 
-    clase = clase_dia(d, festivos_set, puente=saltar_puente)
+    clase = clase_dia(d, festivos_set, puente=saltar_puente, especiales=objetivo_especial)
     ancla = ancla_mismo_dow(d, corte)
+    buscada = CLASE_NORMAL if clase == CLASE_FECHA_ESPECIAL else clase
+    # una fecha fija que no se va a aplicar elige como siempre, candidatos incluidos
+    veta_especiales = objetivo_especial or motivo_fecha(d) is None
 
     fechas: List[date] = []
     saltados: List[Dict[str, str]] = []
     ultimo_normal: Optional[date] = None
     for i in range(max_semanas):
         cand = ancla - timedelta(days=7 * i)
-        c_clase = clase_dia(cand, festivos_set, puente=saltar_puente)
+        c_clase = clase_dia(cand, festivos_set, puente=saltar_puente, especiales=veta_especiales)
         if not _curva_valida(curvas_reales, cand):
             saltados.append({"fecha": cand.isoformat(), "motivo": "sin datos"})
             continue
-        if c_clase == clase:
+        if clase not in (CLASE_FESTIVO, CLASE_FECHA_ESPECIAL) and not sirve_de_referencia(cand, d, ventana):
+            motivo = c_clase if c_clase == CLASE_FECHA_ESPECIAL else "fin_de_anio"
+            saltados.append({"fecha": cand.isoformat(), "motivo": motivo})
+            continue
+        if c_clase == buscada:
             fechas.append(cand)
             if len(fechas) >= n:
                 break

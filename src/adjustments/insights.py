@@ -44,6 +44,7 @@ import pandas as pd
 
 from src.adjustments import data
 from src.adjustments.types import MOTIVOS_CURVA, Alert, StepRecord, parse_date, validar_curva
+from src.prediction import fechas_especiales
 
 logger = logging.getLogger(__name__)
 
@@ -599,6 +600,18 @@ _TEXTOS_ALERTA: Dict[str, Tuple[str, str]] = {
         "Los días especiales se ajustaron sin poder comprobarlo con semanas pasadas; revisa el resultado antes de aprobar."),
     "ESPECIALES_SUGERIDOS": (
         "Hay días especiales con ajuste sugerido", "El sistema propone un ajuste para {dias}."),
+    "FECHA_ESPECIAL_APLICADA": (
+        "Fecha especial ajustada automáticamente",
+        "Para {dias} se usó lo observado en esa misma fecha en años anteriores; revisa el resultado antes de aprobar."),
+    "FECHA_ESPECIAL_SIN_HISTORIA": (
+        "Fecha especial sin historia suficiente",
+        "No hay años anteriores suficientes para ajustar solo {dias}; revísalo con tu criterio."),
+    "FECHA_ESPECIAL_SIN_SEMANAS": (
+        "Faltan datos recientes para una fecha especial",
+        "No hay semanas recientes con datos para calcular {dias}; actualiza el histórico o revísalo tú."),
+    "FECHA_ESPECIAL_BASE_ATRASADA": (
+        "El histórico va atrasado",
+        "La base de {dias} usa semanas más antiguas de lo normal; actualiza los datos antes de aprobar."),
     "RECONCILIACION_ROTA": (
         "El resultado no cuadra con el pronóstico", "Las curvas finales de {dias} no coinciden con la energía calculada; no se puede aprobar."),
     "REFERENCIA_ANIO_EXCLUIDO": (
@@ -889,6 +902,8 @@ def recomendaciones(c: Corrida, d: Datos) -> Dict[str, Any]:
     validaciones: Dict[str, Dict[str, Any]] = {}
     recs, resueltas = [], []
     for f in c.fechas:
+        if fechas_especiales.motivo_fecha(f) is not None:
+            continue  # 24/12, 31/12 y 2/1: el sesgo de días corrientes no les aplica
         seg = _segmento(c.tipo(f), f)
         sg = sesgos.get(seg)
         if not sg or not _hay_evidencia(sg):

@@ -54,11 +54,12 @@ def _hist_semana_santa(factor=1.5):
 # ---------------------------------------------------------------- params
 
 def test_validar_params_defaults_y_validos():
-    assert especiales.validar_params(None) == {"aplicar": False, "alpha": 0.25, "ancla": "actual"}
+    assert especiales.validar_params(None) == {
+        "aplicar": False, "alpha": 0.25, "ancla": "actual", "fechas_fijas": True}
     assert especiales.validar_params({"aplicar": True}) == {
-        "aplicar": True, "alpha": 0.25, "ancla": "actual"}
+        "aplicar": True, "alpha": 0.25, "ancla": "actual", "fechas_fijas": True}
     assert especiales.validar_params({"ancla": "analogos"}) == {
-        "aplicar": False, "alpha": 0.25, "ancla": "analogos"}
+        "aplicar": False, "alpha": 0.25, "ancla": "analogos", "fechas_fijas": True}
 
 
 @pytest.mark.parametrize(
@@ -159,7 +160,7 @@ def test_default_no_cambia_curvas_y_sugiere_dias():
 
     esp = records[4]
     assert esp.paso == "especiales"
-    assert esp.params == {"aplicar": False, "alpha": 0.25, "ancla": "actual"}
+    assert esp.params == {"aplicar": False, "alpha": 0.25, "ancla": "actual", "fechas_fijas": True}
     dia = esp.result.diagnostics["dias"]["2025-04-13"]
     assert dia["motivo"] == "semana_santa"
     assert dia["aplicado"] is False
@@ -357,7 +358,7 @@ def test_overrides_y_params_por_nombre_especiales():
         params={"especiales": {"aplicar": True, "alpha": 0.7}},
     )
     assert records[4].paso == "especiales"
-    assert records[4].params == {"aplicar": True, "alpha": 0.7, "ancla": "actual"}
+    assert records[4].params == {"aplicar": True, "alpha": 0.7, "ancla": "actual", "fechas_fijas": True}
     assert records[4].result.diagnostics["alpha"] == 0.7
 
     omitido = run_pipeline(

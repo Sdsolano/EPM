@@ -30,6 +30,10 @@ Casos borde (regla elegida):
   alerta "SIN_EVIDENCIA_NIVEL" (warning).
 - Los días de brecha (antes de la semana objetivo) se conservan tal cual.
 
+Fechas de fin de año (todos los modos): 24/12, 31/12 y 2/1 nunca son ancla ni día
+ref de un día corriente y, según el mercado, tampoco la ventana 22/12-6/1 para los
+días de fuera (`sirve_de_referencia`); Y y g de esos días se calculan sin la ventana.
+
 Ancla por días análogos (Fase 2b, R3; lógica en `steps/_analogos.py`):
 - Param `ancla`: "actual" (default, todo lo anterior intacto) | "analogos".
   Con "analogos", para cada día d: a = ancla actual (último mismo día de semana
@@ -81,11 +85,14 @@ from src.adjustments.data import (
     TIPO_SABADO,
     energia_curva,
     energia_diaria,
+    especiales_aplicables,
     iso,
     tipo_dia,
+    ventana_ctx,
 )
 from src.adjustments.steps import _analogos, _params
 from src.adjustments.types import Alert, Curves, RunContext, StepResult, validar_curva
+from src.prediction.fechas_especiales import en_ventana, sirve_de_referencia
 from src.prediction.holiday_homology import find_homologous_holiday_date
 
 DEFAULTS: Dict[str, Any] = {"alpha": 0.25}
@@ -179,8 +186,14 @@ def _evidencia(
     desfase: int,
     excluidos: Set[int] = frozenset(),
 ) -> Optional[Dict[str, Any]]:
+    ventana = ventana_ctx(ctx)
+    corriente = iso(d) not in festivos
+
     def ok(x: date, permitir_festivo: bool = False, lado_ref: bool = False) -> bool:
         if lado_ref and x.year in excluidos:
+            return False
+        # anclas y día ref de un día corriente: sin fechas especiales ni (según mercado) fin de año
+        if corriente and not sirve_de_referencia(x, d, ventana):
             return False
         return iso(x) in energia and energia[iso(x)] > 0 and (
             permitir_festivo or iso(x) not in festivos
@@ -292,6 +305,13 @@ def _step_reciente(ctx: RunContext, prev: Curves, p: Dict[str, Any]) -> StepResu
     crec = _crec.crecimiento_interanual(
         curvas, ctx.fecha_corte, festivos, ventana_dias=ventana, min_pares=min_pares
     )
+    # días de fuera de la ventana de fin de año: Y sin los pares de la ventana
+    fin_anio = ventana_ctx(ctx)
+    aplicables = especiales_aplicables(ctx)
+    fuera = [d for d in dias_semana(ctx.semana_inicio) if not en_ventana(d, fin_anio)]
+    crec_fuera = crec if not (fin_anio and fuera) else _crec.crecimiento_interanual(
+        curvas, ctx.fecha_corte, festivos, ventana_dias=ventana, min_pares=min_pares, ventana_fin_anio=fin_anio
+    )
     # desfase de R2, calculado una sola vez con la misma definición que `fecha_r2` (sin referencia o 0 → 364)
     desfase = _rr.desfase_r2(ctx.semana_inicio, ctx.semana_ref_inicio, anual_si_falta=True)
 
@@ -309,7 +329,8 @@ def _step_reciente(ctx: RunContext, prev: Curves, p: Dict[str, Any]) -> StepResu
         f_ = iso(d)
         if f_ not in seleccion:
             seleccion[f_] = _rr.seleccionar_recientes(
-                d, curvas, ctx.fecha_corte, festivos, n=2, saltar_puente=pr["saltar_puente"]
+                d, curvas, ctx.fecha_corte, festivos, n=2, saltar_puente=pr["saltar_puente"], ventana=fin_anio,
+                objetivo_especial=f_ in aplicables,
             )
         return seleccion[f_]
 
@@ -364,7 +385,8 @@ def _step_reciente(ctx: RunContext, prev: Curves, p: Dict[str, Any]) -> StepResu
         if fuente == "interanual_estacional" and s_sem is None:
             efectiva = "interanual"
         rg = _crec.calcular_g(
-            crec.Y, lag, fuente=efectiva, g_fijo=pr["g_fijo"], g_k=pr["g_k"], g_min=pr["g_min"],
+            (crec if en_ventana(d, fin_anio) else crec_fuera).Y, lag, fuente=efectiva,
+            g_fijo=pr["g_fijo"], g_k=pr["g_k"], g_min=pr["g_min"],
             g_max=pr["g_max"], s_sem=s_sem, fecha=f,
         )
         alertas_dia.extend(rg.alertas)
@@ -436,7 +458,7 @@ def _step_reciente(ctx: RunContext, prev: Curves, p: Dict[str, Any]) -> StepResu
         "desfase_dias": desfase,
         "anios_excluidos": sorted(anios_excluidos(ctx)),
         "dias": por_dia,
-        "crecimiento": {**crec.to_dict(), "fuente_g": fuente},
+        "crecimiento": {**(crec_fuera if fuera else crec).to_dict(), "fuente_g": fuente},
         "referencias": referencias,
     }
     return StepResult(curves=curves, diagnostics=diagnostics, alerts=alerts)
