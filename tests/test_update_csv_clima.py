@@ -59,7 +59,7 @@ def test_vuelve_a_pedir_dias_ya_guardados(tmp_path, monkeypatch):
         def json(self):
             return {"data": [_dia("2026-01-02", 17.0, 90.0)]}
 
-    monkeypatch.setattr(U.requests, "get", lambda url: urls.append(url) or Respuesta())
+    monkeypatch.setattr(U.requests, "get", lambda url, **kw: urls.append(url) or Respuesta())
 
     U.req_clima_api("X")
 
@@ -76,7 +76,7 @@ def test_sin_datos_en_la_api_no_toca_el_csv(tmp_path, monkeypatch):
         def json(self):
             return {"success": False}
 
-    monkeypatch.setattr(U.requests, "get", lambda url: Respuesta())
+    monkeypatch.setattr(U.requests, "get", lambda url, **kw: Respuesta())
 
     U.req_clima_api("Nuevo")
 
