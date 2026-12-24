@@ -20,10 +20,8 @@ No tocar `src/prediction/` ni `src/adjustments/` (otra rama, `feat/ajustes-dias-
 - Implementado (cambio + tests). Ronda 1 completa: 8 ángulos + regresión; sin regresión en caminos felices.
 - Corregido en línea: reintento de `os.replace` (Windows), columnas propias del CSV se conservan,
   valor guardado no numérico ya no revienta, el log lista los días cambiados sin volcar el JSON.
-- ABIERTO, decide el usuario (altitud: "alta, PLAUSIBLE"; el resto de agentes: media): los días cargados
-  a mano desde XM (`contingencia/medidas_xm.py`) ahora se pisan con lo que traiga la API en los últimos
-  180 días. Es el comportamiento pedido; si XM debe mandar, hace falta marcar el origen de la fila.
-  No se corrió segunda ronda porque no hubo cambio de código para este punto.
+- CERRADO (decisión del usuario, 2026-12-23, transmitida por la sesión coordinadora): manda la API también
+  sobre las cargas manuales de XM; no se marca el origen de las filas.
 - Aceptados: un 0 de la API reemplaza (no se distingue de un dato real); correcciones de más de 180 días
   no entran; `TOTAL` 0 si la fila guardada no tenía P1..P24 y la API los trae todos nulos (no visto en datos);
   `groupby.last` como alternativa de fusión (opcional); escritura atómica duplicada con `api/main.py`;
