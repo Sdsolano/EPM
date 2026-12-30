@@ -14,6 +14,7 @@ Versión: 1.0.0
 """
 
 from fastapi import FastAPI, HTTPException, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
@@ -42,12 +43,14 @@ from src.prediction.hourly.adjustment_validator import HourlyAdjustmentValidator
 from src.pipeline.update_csv import full_update_csv, full_update_csv_diario
 from src.prediction.xm_ido_client import XMIdoClient, formatear_eventos_dna
 from fastapi.concurrency import run_in_threadpool
+from src.adjustments import eventos as eventos_mod
 from src.adjustments.router import (
     router as adjustments_router, set_base_provider, set_data_refresher, set_model_checker,
 )
 from src.adjustments.router_asr import router as adjustments_asr_router
 from src.adjustments.router_insights import router as adjustments_insights_router
 from src.adjustments.migrations import migrar_en_segundo_plano
+from src.utils.openai_utils import modelo_openai, quitar_enlaces
 
 # Cliente del portal IDO de XM (DNA) — instancia única a nivel de módulo
 # para reutilizar el token de Azure B2C (dura 1h) entre requests.
@@ -779,8 +782,9 @@ async def get_future_events_from_openai(
     Obtiene eventos futuros que podrían afectar la demanda energética.
 
     Delega en `src.adjustments.eventos.obtener_eventos` (cache en disco por
-    UCP/semana y saneo); la consulta a OpenAI vive en ese módulo. Nunca lanza:
-    sin API_KEY o ante cualquier fallo devuelve `{}` (o la última cache válida).
+    UCP/semana y saneo); la consulta a OpenAI vive en ese módulo. Si la consulta
+    falla devuelve la última cache válida y, si no hay, lanza
+    `EventosNoDisponibles`: un fallo no es lo mismo que "sin eventos".
 
     Args:
         ucp: Nombre del UCP (ej: 'Atlantico', 'Oriente')
@@ -790,18 +794,7 @@ async def get_future_events_from_openai(
     Returns:
         Dict[str, str]: Diccionario con formato {"YYYY-MM-DD": "Nombre del evento"}
     """
-    try:
-        from src.adjustments import eventos as eventos_mod
-    except Exception as e:
-        logger.error(f"No se pudo importar src.adjustments.eventos: {e}")
-        return {}
-
-    try:
-        return await eventos_mod.obtener_eventos(ucp, fecha_inicio, fecha_fin)
-    except Exception as e:
-        logger.error(f"Error obteniendo eventos futuros: {e}")
-        logger.error(traceback.format_exc())
-        return {}
+    return await eventos_mod.obtener_eventos(ucp, fecha_inicio, fecha_fin, lanzar_si_falla=True)
 
 
 async def analyze_error_with_openai(
@@ -905,13 +898,12 @@ Busca en internet eventos o condiciones que pudieron causar tanto el error mensu
 
 Proporciona un análisis conciso (máximo 3-4 oraciones) con las causas más probables encontradas, conectando los eventos puntuales con las tendencias mensuales."""
 
-        logger.info(f"🤖 Consultando OpenAI (gpt-5-mini Responses API) para análisis de causalidad ({error_type})...")
+        logger.info(f"🤖 Consultando OpenAI ({modelo_openai()}, Responses API) para análisis de causalidad ({error_type})...")
 
         # Llamar a OpenAI con búsqueda en internet habilitada
-        # Nota: GPT-5-mini usa la nueva Responses API con web_search nativo
         response = await run_in_threadpool(
             lambda: client.responses.create(
-                model="gpt-5-mini",  # Modelo GPT-5-mini con capacidad de búsqueda web
+                model=modelo_openai(),
                 input=[  # NOTA: Responses API usa 'input' en lugar de 'messages'
                     {
                         "role": "user",
@@ -927,7 +919,7 @@ Proporciona un análisis conciso (máximo 3-4 oraciones) con las causas más pro
         )
 
         # La respuesta viene directamente en output_text en la nueva Responses API
-        analysis = response.output_text.strip()
+        analysis = quitar_enlaces(response.output_text.strip())
         logger.info(f"✓ Análisis de OpenAI recibido: {len(analysis)} caracteres")
 
         return analysis
@@ -2916,8 +2908,10 @@ async def get_events(request: EventsRequest):
                 logger.info(f"    {fecha_evento}: {nombre_evento}")
         return EventsResponse(events=events)
     except Exception as e:
-        logger.warning(f"⚠ Error obteniendo eventos futuros: {e}")
-        events = {}
+        logger.error(f"⚠ Error obteniendo eventos futuros: {e}")
+        # `message` es el campo que el backend intermedio reenvía al front
+        mensaje = "No se pudo consultar los eventos en OpenAI. Revisa el log del servicio de pronósticos."
+        return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"detail": mensaje, "message": mensaje})
 
 
 # Frases con las que el modelo narra su proceso de búsqueda; el texto va directo a la UI del cliente
@@ -2945,7 +2939,7 @@ def sanitize_analysis_text(text: str) -> str:
     if not text:
         return text
 
-    cleaned = _CITATION_PATTERN.sub("", text)
+    cleaned = _CITATION_PATTERN.sub("", quitar_enlaces(text))
     sentences = re.split(r"(?<=[.!?])\s+", cleaned)
     kept = [s.strip() for s in sentences if s.strip() and not _META_SEARCH_PATTERN.search(s)]
 
@@ -3034,7 +3028,7 @@ async def analyze_deviation_with_openai(
 
         response = await run_in_threadpool(
             lambda: client.responses.create(
-                model="gpt-5-mini",
+                model=modelo_openai(),
                 input=[
                     {
                         "role": "user",
@@ -3109,7 +3103,7 @@ Reglas de redacción: el texto va directo a un informe para el cliente, así que
                     client = OpenAI(api_key=api_key)
                     response = await run_in_threadpool(
                         lambda: client.responses.create(
-                            model="gpt-5-mini",
+                            model=modelo_openai(),
                             input=[{"role": "user", "content": resumen_prompt}]
                         )
                     )

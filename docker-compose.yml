@@ -27,5 +27,6 @@ services:
       DEMO_PASSWORD: ${DEMO_PASSWORD:?define DEMO_PASSWORD}
       DATABASE_URL: postgresql://epm:epm@db:5432/epm
       API_KEY: ${API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
 volumes:
   pgdata:

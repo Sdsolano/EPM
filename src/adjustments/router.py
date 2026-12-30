@@ -125,7 +125,7 @@ UCP_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 _UCP_RE = re.compile(UCP_PATTERN)
 ERRORES_ENTRADA = (ValueError, OverflowError)  # errores del pipeline/fechas que se responden como 422
 MAX_N_DAYS = 90  # límite de PredictRequest.n_days
-EVENTOS_TIMEOUT = 5  # segundos; si OpenAI tarda más, la corrida sigue sin alertas de eventos
+EVENTOS_TIMEOUT = 5  # segundos; si OpenAI tarda más, la corrida sigue sin alertas y la consulta termina en segundo plano
 FUENTE_BASE_MODELO = "modelo"
 FUENTE_BASE_EXTERNA = "externa"
 FUENTE_FESTIVOS_API = "api"
@@ -621,6 +621,30 @@ def _semana_de(meta: Dict[str, Any]) -> Optional[set]:
 # Tope de corridas que lee `_aprobadas_anio`. Se piden SOLO las aprobadas (una vigente por semana: ≈ 53 al año),
 # así que el tope nunca se alcanza; si aun así se alcanzara se avisa en el log en vez de cortar en silencio.
 MAX_APROBADAS_ANIO = 500
+_EVENTOS_EN_CURSO: Dict[Tuple[str, date], "asyncio.Task[Dict[str, str]]"] = {}
+
+
+async def _eventos_semana(ucp: str, lunes: date) -> Dict[str, str]:
+    """
+    Eventos de la semana esperando como máximo `EVENTOS_TIMEOUT`.
+
+    Al vencer el plazo la consulta no se cancela: termina en segundo plano y deja la cache lista para la
+    siguiente corrida. Las corridas simultáneas de la misma (UCP, semana) comparten una sola consulta.
+    """
+    clave = (ucp, lunes)
+    tarea = _EVENTOS_EN_CURSO.get(clave)
+    if tarea is None or tarea.done() or tarea.get_loop() is not asyncio.get_running_loop():
+        tarea = asyncio.create_task(eventos.eventos_de_semana(ucp, lunes))
+        _EVENTOS_EN_CURSO[clave] = tarea
+
+        def _terminada(t: "asyncio.Task[Dict[str, str]]") -> None:
+            if _EVENTOS_EN_CURSO.get(clave) is t:
+                del _EVENTOS_EN_CURSO[clave]
+            if not t.cancelled():
+                t.exception()  # marca la excepción como leída; el fallo ya quedó en el log
+
+        tarea.add_done_callback(_terminada)
+    return await asyncio.wait_for(asyncio.shield(tarea), timeout=EVENTOS_TIMEOUT)
 
 
 def _aprobadas_anio(store: Store, ucp: str, anio: int) -> Dict[str, float]:
@@ -696,9 +720,11 @@ async def _compute(req: RunRequest, store: Optional[Store] = None) -> Tuple[List
     ctx.extras["modos_paso"] = automatico.modos_paso(ctx.ucp)
     ctx.extras["segmentos_paso"] = automatico.segmentos(ctx.ucp)
     try:
-        ctx.extras["eventos"] = await asyncio.wait_for(
-            eventos.eventos_de_semana(ctx.ucp, ctx.semana_inicio), timeout=EVENTOS_TIMEOUT
-        ) or {}
+        ctx.extras["eventos"] = await _eventos_semana(ctx.ucp, ctx.semana_inicio) or {}
+    except asyncio.TimeoutError:
+        logger.warning("[ajustes] eventos de %s tardan más de %s s; la corrida sigue sin ellos y quedarán en "
+                       "cache para la siguiente", req.ucp, EVENTOS_TIMEOUT)
+        ctx.extras["eventos"] = {}
     except Exception as e:  # noqa: BLE001 — red/OpenAI: degradación silenciosa, sin alertas de eventos
         logger.warning("[ajustes] eventos de %s no disponibles (%s); la corrida sigue sin ellos",
                        req.ucp, _corto(e))
