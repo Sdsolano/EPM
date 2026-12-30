@@ -9,20 +9,21 @@ de `steps/control.py`; nunca modifica curvas ni bloqueos.
 Contrato
 --------
 - `consultar_openai(ucp, inicio, fin, *, client=None)`: síncrona; replica el
-  prompt y la llamada `client.responses.create(model="gpt-5-mini",
+  prompt y la llamada `client.responses.create(model=modelo_openai(),
   tools=[{"type": "web_search"}])`; limpia markdown y parsea JSON. Sin
   `API_KEY` (o sin `openai`) **lanza** `EventosNoDisponibles`, igual que ante
   cualquier fallo del cliente: un fallo no equivale a "sin eventos". Un
   resultado vacío parseado sí es un éxito (`{}`). `client` es inyectable para
   tests.
 - `obtener_eventos(ucp, inicio, fin, *, consultar=None, cache_dir=None,
-  ttl_dias=7, ttl_vacios_dias=1)`: asíncrona; cache en `.cache/eventos_ajustes`
+  ttl_dias=7, ttl_vacios_dias=1, lanzar_si_falla=False)`: asíncrona; cache en `.cache/eventos_ajustes`
   (o `AJUSTES_EVENTOS_CACHE_DIR`, si está vacío se usa el default) con JSON
   `{ucp, inicio, fin, generado, eventos}`, con clave exacta `(ucp, inicio, fin)`
   y archivo `{ucp}_{inicio}_{fin}.json`. Una respuesta vacía exitosa también se
   cachea, pero con `ttl_vacios_dias` (corto, reintenta pronto). Cualquier fallo
   de la consulta devuelve la cache vieja si existe o `{}`, **sin sobrescribirla**
-  ni lanzar; un fallo al guardar la cache no descarta los eventos frescos. La
+  ni lanzar (con `lanzar_si_falla=True`, sin cache previa lanza
+  `EventosNoDisponibles`); un fallo al guardar la cache no descarta los eventos frescos. La
   llamada síncrona se ejecuta con `asyncio.to_thread`.
 - `eventos_de_semana(ucp, lunes, ...)`: rango lunes..domingo.
 
@@ -44,6 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from src.adjustments.types import parse_date
+from src.utils.openai_utils import modelo_openai
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +53,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CACHE_DIR_DEFAULT = ROOT / ".cache" / "eventos_ajustes"
 ENV_CACHE_DIR = "AJUSTES_EVENTOS_CACHE_DIR"
 MAX_LEN_EVENTO = 120
-_MODELO = "gpt-5-mini"
+TIMEOUT_OPENAI = 60  # segundos; la búsqueda web tarda unos 20-25 s
 _RE_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _RE_SLUG = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -138,13 +140,13 @@ def consultar_openai(
         except Exception as exc:  # pragma: no cover - depende del entorno
             raise EventosNoDisponibles(f"openai no disponible: {exc}") from exc
         try:
-            client = OpenAI(api_key=api_key, timeout=5, max_retries=0)
+            client = OpenAI(api_key=api_key, timeout=TIMEOUT_OPENAI, max_retries=0)
         except Exception as exc:
             raise EventosNoDisponibles(f"No se pudo crear el cliente OpenAI: {exc}") from exc
 
     try:
         response = client.responses.create(
-            model=_MODELO,
+            model=modelo_openai(),
             input=[{"role": "user", "content": _prompt(ucp, inicio_s, fin_s)}],
             tools=[{"type": "web_search"}],
         )
@@ -261,6 +263,7 @@ async def obtener_eventos(
     cache_dir: Any = None,
     ttl_dias: Optional[float] = 7,
     ttl_vacios_dias: Optional[float] = 1,
+    lanzar_si_falla: bool = False,
 ) -> Dict[str, str]:
     """
     Eventos de `[inicio, fin]` con cache exacta por `(ucp, inicio, fin)`.
@@ -269,7 +272,9 @@ async def obtener_eventos(
     `ttl_vacios_dias`, más corto, para permitir reintentar pronto). Si no, se
     llama `consultar` (default `consultar_openai`) en un hilo. Un fallo de la
     consulta devuelve la cache vieja o `{}` y **no** la sobrescribe; un fallo al
-    guardar no descarta los eventos obtenidos. Solo deja warnings en el log.
+    guardar no descarta los eventos obtenidos. Solo deja warnings en el log,
+    salvo con `lanzar_si_falla`: si la consulta falla y no hay cache previa
+    lanza `EventosNoDisponibles`, para no confundir el fallo con "sin eventos".
     """
     inicio_d, fin_d = _fecha(inicio), _fecha(fin)
     if inicio_d is None or fin_d is None or fin_d < inicio_d:
@@ -292,6 +297,8 @@ async def obtener_eventos(
                        ucp, inicio_d, fin_d, exc)
         if previa is not None:
             return _sanear(previa.get("eventos"), inicio_d, fin_d)
+        if lanzar_si_falla:
+            raise EventosNoDisponibles(str(exc)) from exc
         return {}
 
     eventos = _sanear(crudo, inicio_d, fin_d)
